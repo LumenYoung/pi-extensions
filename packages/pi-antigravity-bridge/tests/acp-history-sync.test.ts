@@ -159,6 +159,23 @@ describe("AcpHistorySync finish ordering", () => {
 		expect(resumed.plan.kind).toBe("resume");
 	});
 
+	it("does not confirm rewritten history when a parked tool finishes in the old session", () => {
+		const sync = new AcpHistorySync(request);
+		sync.bound("t1");
+		sync.dispatching();
+		const call = assistant("call", 2);
+		sync.park(request, call);
+		const rewritten = [user("compressed", 1), call, tr()];
+		const resumed = new AcpHistorySync(rewritten, { ...sync.record(), conversationId: "conv-old" }, { continuation: true });
+		resumed.bound("t1");
+		resumed.dispatching();
+		const result = resumed.finish({ ok: true, promptTerminal: true, conversationId: "conv-old" }, assistant("ok", 4), rewritten);
+		expect(result).toEqual({ settled: "invalidated", reason: "context-changed-while-parked" });
+		const next = new AcpHistorySync([...rewritten, user("next task", 5)], { ...resumed.record(), conversationId: "conv-old" });
+		expect(next.boundConversationId).toBeNull();
+		expect(next.plan.embeddedContext).toContain("compressed");
+	});
+
 	it("aborted beats terminal: an aborted turn invalidates as interrupted", () => {
 		const sync = new AcpHistorySync(request, undefined);
 		sync.bound("t1");

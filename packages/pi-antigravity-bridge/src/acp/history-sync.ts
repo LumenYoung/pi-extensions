@@ -185,6 +185,12 @@ export class AcpHistorySync {
 			return { settled: "invalidated", reason: "interrupted" };
 		}
 		if (outcome.ok && outcome.promptTerminal && this.#coordinator.settleable) {
+			// A reattached tool call finished in the old AGY session. No one
+			// dispatched the reconstructed plan, so it cannot confirm a new prefix.
+			if (this.#options.continuation && this.freshConversation) {
+				this.#coordinator.invalidate("context-changed-while-parked");
+				return { settled: "invalidated", reason: "context-changed-while-parked" };
+			}
 			this.#coordinator.terminal(this.#projectionOf(messages), assistant);
 			return { settled: "terminal" };
 		}

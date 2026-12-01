@@ -19,6 +19,7 @@
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -101,6 +102,10 @@ import {
 	type BridgeEndpoint,
 	type RealmSession,
 } from "../src/runtime.js";
+import {
+	createSubagentChildExtensionRegistration,
+	isAntigravityModel,
+} from "../src/subagents-bridge.js";
 import {
 	ACTIVATE_SKILL_TOOL_NAME,
 	activateSkillSchema,
@@ -227,6 +232,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	let currentSessionManager: unknown;
 	let lastConversationId: string | undefined;
 	let realmSession: RealmSession | null = null;
+	const subagentChildExt = createSubagentChildExtensionRegistration({
+		extensionPath: fileURLToPath(import.meta.url),
+		onError: (err) => {
+			fileLog.log("subagent-child-ext-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
+		},
+	});
 	// Session-only visibility overrides; never change either application's MCP config.
 	const hiddenBridgeTools = new Set<string>();
 	const getBridgeTools = () => bridgedPiTools(pi.getAllTools(), pi.getActiveTools(), loadConfig().bridgeTools, hiddenBridgeTools, engine);
@@ -356,6 +367,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		usageEstimate: () => loadConfig().acp.usageEstimate,
 		sessionOpTimeoutMs: () => loadConfig().acp.sessionTimeoutMs,
 		sessionRetryOnTimeout: () => loadConfig().acp.sessionRetryOnTimeout,
+		leanAgent: () => loadConfig().acp.leanAgent,
+		ownBridge: () => {
+			const handle = mcpHandle;
+			if (!handle || loadConfig().bridgeTools === "none") return undefined;
+			return { pid: process.pid, port: handle.port, token: handle.token, tokenHeader: TOKEN_HEADER };
+		},
 		// ACP request_permission parity with the approval gate: with the gate
 		// off, skipPermissions turns auto-allow in the driver. With the gate
 		// staged (gateActive) skipPermissions never applies, because the hook
@@ -728,6 +745,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// mid-session opens a fresh agy conversation on the next turn; the
 	// digest re-delivers pi-side context into it. UI only.
 	pi.on("model_select", (event, ctx) => {
+		currentSessionManager = ctx.sessionManager;
+		subagentChildExt.sync(liveSessionId(ctx.sessionManager), isAntigravityModel(event.model));
 		try {
 			const msg = handoffToast({
 				api: event.model?.api,
@@ -912,6 +931,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	pi.on("session_start", async (event, ctx) => {
 		currentSessionManager = ctx.sessionManager;
 		realmSession ??= joinRealm();
+		subagentChildExt.sync(liveSessionId(ctx.sessionManager), isAntigravityModel(ctx.model));
 		if (ctx.hasUI) activeUi = ctx.ui;
 		// First-run engine picker: ask once, on the first interactive start,
 		// which turn engine to use. Skipped headless (ctx.mode !== "tui"),
@@ -1419,6 +1439,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			await h?.close();
 			hiddenBridgeTools.clear();
 		} finally {
+			subagentChildExt.dispose();
 			// Leaving the realm revokes this session's route; only the last session
 			// to leave tears down the shared listener and per-realm artifacts.
 			await realmSession?.leave();
@@ -1489,6 +1510,7 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 		row("bridge tools:", config.bridgeTools),
 		row("digest:", config.digest ? "on" : "off"),
 		row("system prompt:", config.systemPrompt ? "on" : "off"),
+		row("ACP lean agent:", config.acp.leanAgent ? "on (pi-bridge-lean)" : "off"),
 		// issue #23: unparseable hand-edited values must not fail silently.
 		...(config.parseWarnings ?? []).map((w, i) => row(i === 0 ? "config warnings:" : "", w)),
 	];
@@ -1505,7 +1527,7 @@ function statusText(ctx: AgyCommandCtx): string {
 		`  sessions:      ${ctx.store.size} bound`,
 		`  config:        ${configPath()}`,
 		"",
-		"Subcommands: /agy auth, /agy auth-manual, /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high|xhigh, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|codemode|none, /agy tools [hide|show <name>|reset], /agy web on|off, /agy digest on|off, /agy system-prompt on|off, /agy timeout <1-1440|off>, /agy patch-cleanup, /agy clear, /agy doctor",
+		"Subcommands: /agy auth, /agy auth-manual, /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high|xhigh, /agy agent <name|off>, /agy lean-agent on|off, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|codemode|none, /agy tools [hide|show <name>|reset], /agy web on|off, /agy digest on|off, /agy system-prompt on|off, /agy timeout <1-1440|off>, /agy patch-cleanup, /agy clear, /agy doctor",
 	].join("\n");
 }
 
@@ -1513,7 +1535,7 @@ function statusText(ctx: AgyCommandCtx): string {
 function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 	pi.registerCommand("agy", {
 		description:
-			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|xhigh|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|codemode|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|timeout <1-1440|off>|patch-cleanup|clear]",
+			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|xhigh|agent <name|off>|lean-agent on|off|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|codemode|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|timeout <1-1440|off>|patch-cleanup|clear]",
 		handler: async (args, cmdCtx: ExtensionCommandContext) => {
 			const ui = cmdCtx.ui;
 			if (ui) ctx.setActiveUi(ui);
@@ -2075,6 +2097,29 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 				}
 				return;
 			}
+			if (sub === "lean-agent") {
+				if (val === "on" || val === "off") {
+					const prevLean = loadConfig().acp.leanAgent;
+					const next = saveConfig({ acp: { leanAgent: val === "on" } });
+					if (next.acp.leanAgent !== prevLean) {
+						// Existing agy conversations keep the agent they were created
+						// under across session/load, and the system-prompt gate stays
+						// closed for bound conversations. Clear bindings so the next
+						// turn opens a fresh session under the new agent.
+						ctx.store.clear();
+						ctx.pendingCompactionHandoff.clear();
+					}
+					ui?.notify(
+						next.acp.leanAgent
+							? "ACP lean-agent on: cleared bound sessions; next ACP turn opens a fresh pi-bridge-lean session (tools: [], inheritMcp: true) without agy's native tools."
+							: "ACP lean-agent off: cleared bound sessions; next ACP turn opens a fresh default-agent session.",
+						"info",
+					);
+				} else {
+					ui?.notify(`ACP lean-agent: ${loadConfig().acp.leanAgent ? "on" : "off"}\nusage: /agy lean-agent on|off`, "info");
+				}
+				return;
+			}
 
 			if (sub === "thinking") {
 				if (val === "low" || val === "medium" || val === "high" || val === "xhigh") {
@@ -2221,6 +2266,14 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			currentValue: config.acp.sessionRetryOnTimeout ? "on" : "off",
 			values: ["off", "on"],
 		},
+		{
+			id: "acp-lean-agent",
+			label: "ACP lean agent (pi-bridge-lean)",
+			description:
+				"Stage a minimal custom agent (tools: [], inheritMcp: true) in the isolated ACP home so agy drops its built-in coding persona and native tools, routing all tool calls through Pi's MCP bridge via call_mcp_tool. Default off.",
+			currentValue: config.acp.leanAgent ? "on" : "off",
+			values: ["off", "on"],
+		},
 	];
 
 	const resolved = await ui.custom<string | undefined>(
@@ -2266,6 +2319,11 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 								...pending.acp,
 								sessionRetryOnTimeout: newValue === "on",
 							};
+						} else if (id === "acp-lean-agent") {
+							pending.acp = {
+								...pending.acp,
+								leanAgent: newValue === "on",
+							};
 						}
 					},
 				},
@@ -2303,7 +2361,12 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 	}
 
 	try {
+		const prevLean = config.acp.leanAgent;
 		const next = saveConfig(pending);
+		if (pending.acp?.leanAgent !== undefined && next.acp.leanAgent !== prevLean) {
+			ctx.store.clear();
+			ctx.pendingCompactionHandoff.clear();
+		}
 		const changed = [
 			pending.mode ? `mode=${next.mode}` : null,
 			pending.readOnly !== undefined ? `readOnly=${next.readOnly ? "on" : "off"}` : null,
@@ -2321,6 +2384,9 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			pending.acp?.sessionTimeoutMs !== undefined ? `ACP session timeout=${next.acp.sessionTimeoutMs}ms` : null,
 			pending.acp?.sessionRetryOnTimeout !== undefined
 				? `ACP session/new retry=${next.acp.sessionRetryOnTimeout ? "on" : "off"}`
+				: null,
+			pending.acp?.leanAgent !== undefined
+				? `ACP lean agent=${next.acp.leanAgent ? "on" : "off"}`
 				: null,
 		]
 			.filter(Boolean)

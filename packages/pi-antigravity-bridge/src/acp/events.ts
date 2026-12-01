@@ -69,7 +69,7 @@ export function mapUpdate(update: unknown): MappedUpdate {
 				kind: "tool_start",
 				toolCallId: id,
 				name: metaToolName(u._meta) ?? nativeMcp?.name ?? stringField(u.name) ?? toolName(u.title, u.kind),
-				args: rawArguments(u.rawInput),
+				args: rawArguments(u.rawInput ?? u.args),
 				mcpServer: stringField(recordField(recordField(u._meta).mcp).server) ?? nativeMcp?.server,
 				// Edits carry their native diff HERE, on the pending tool_call
 				// frame (run 6:10) — the completed update carries only display
@@ -116,20 +116,34 @@ export function mapUpdate(update: unknown): MappedUpdate {
 }
 
 /** MCP tools wrap their args in an `arguments` envelope
- *  ({arguments:{...}}); native tools carry them directly (probe 2026-09-03:
- *  bridge_echo rawInput {arguments:{text}}, edit_file rawInput {file_path}). */
+ *  ({arguments:{...}}) or PascalCase `Arguments` on `call_mcp_tool`
+ *  ({ServerName, ToolName, Arguments:{...}}); native tools carry them
+ *  directly (probe 2026-09-03: bridge_echo rawInput {arguments:{text}},
+ *  edit_file rawInput {file_path}). */
 function rawArguments(rawInput: unknown): Record<string, unknown> {
 	const rec = recordField(rawInput);
-	const args = rec.arguments;
+	const args = rec.arguments ?? rec.Arguments;
 	return typeof args === "object" && args !== null && !Array.isArray(args)
 		? (args as Record<string, unknown>)
 		: rec;
 }
 
-/** Only our known server prefix is unambiguous without _meta. */
+/** Only our known server prefix is unambiguous without _meta. Recognizes both
+ *  direct `mcp_pi-bridge[-<pid>]_<tool>` declarations and `call_mcp_tool`
+ *  dispatches (used by custom agents such as `pi-bridge-lean`). */
 function nativeMcpTool(update: Record<string, unknown>): { name: string; server: string } | undefined {
-	const match = /^mcp_(pi-bridge(?:-\d+)?)_(.+)$/.exec(stringField(update.name) ?? "");
-	return match ? { server: match[1]!, name: match[2]! } : undefined;
+	const name = stringField(update.name) ?? "";
+	const match = /^mcp_(pi-bridge(?:-\d+)?)_(.+)$/.exec(name);
+	if (match) return { server: match[1]!, name: match[2]! };
+	if (name === "call_mcp_tool") {
+		const raw = recordField(update.rawInput ?? update.args);
+		const server = stringField(raw.ServerName ?? raw.server_name);
+		const tool = stringField(raw.ToolName ?? raw.tool_name);
+		if (server && tool && /^pi-bridge(?:-\d+)?$/.test(server)) {
+			return { server, name: tool };
+		}
+	}
+	return undefined;
 }
 
 /** Clean tool name for MCP tools: the title is "<server>_<tool>" (e.g.

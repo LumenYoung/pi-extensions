@@ -21,6 +21,27 @@ export function agyHomeStagingDir(): string {
 	return path.join(bridgeDir(), "acp-homes");
 }
 
+/** Name of the staged minimal custom agent for ACP lean mode. */
+export const LEAN_AGENT_NAME = "pi-bridge-lean";
+
+/** Markdown definition written to `<staged>/antigravity-cli/agents/pi-bridge-lean.md`
+ *  when `acp.leanAgent` is enabled. `tools: []` drops Antigravity's native
+ *  file/shell/subagent/ask tools; `inheritMcp: true` exposes the session's
+ *  own Pi bridge MCP server from `<staged>/config/mcp_config.json` through
+ *  `call_mcp_tool`. */
+export const LEAN_AGENT_CONTENT = [
+	"---",
+	`name: ${LEAN_AGENT_NAME}`,
+	"description: Minimal ACP host agent that delegates all tools to Pi's MCP bridge",
+	"tools: []",
+	"inheritMcp: true",
+	"---",
+	"You are running inside Pi. Follow the Pi system prompt, rules, and project instructions delivered in the user turn.",
+	"Use `call_mcp_tool` against the Pi bridge MCP server (`pi-bridge-...`) for all file, shell, and extension tools.",
+	"Do not use Antigravity's `manage_task` or artifact workflows unless explicitly asked.",
+	"",
+].join("\n");
+
 export interface StageAgyHomeOptions {
 	geminiHome?: string;
 	parentDir?: string;
@@ -33,6 +54,9 @@ export interface StageAgyHomeOptions {
 	 *  agy never reads global - a marker-disabled own entry would break G9
 	 *  silently inside our own home. Omit when the bridge is off. */
 	ownBridge?: { pid: number; port: number; token: string; tokenHeader: string };
+	/** Stage `<staged>/antigravity-cli/agents/pi-bridge-lean.md` without
+	 *  mutating the user's real `~/.gemini/antigravity-cli/agents/`. */
+	leanAgent?: boolean;
 }
 
 /** Isolate a spawned agy from per-pid bridge entries in the global MCP
@@ -69,7 +93,33 @@ export function stageAgyHome(opts: StageAgyHomeOptions = {}): string {
 		fs.writeFileSync(path.join(staged, "config", "mcp_config.json"), JSON.stringify({ ...config, mcpServers: filtered }), { mode: 0o600 });
 
 		const appData = path.join(geminiHome, "antigravity-cli");
-		if (fs.existsSync(appData)) linkDirectory(appData, path.join(staged, "antigravity-cli"));
+		const stagedAppData = path.join(staged, "antigravity-cli");
+		if (opts.leanAgent) {
+			fs.mkdirSync(stagedAppData, { mode: 0o700 });
+			if (fs.existsSync(appData)) {
+				for (const entry of fs.readdirSync(appData, { withFileTypes: true })) {
+					if (entry.name === "agents") continue;
+					const source = path.join(appData, entry.name);
+					const target = path.join(stagedAppData, entry.name);
+					let stat: fs.Stats | fs.Dirent = entry;
+					if (entry.isSymbolicLink()) {
+						try {
+							stat = fs.statSync(source);
+						} catch (err) {
+							if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+							throw err;
+						}
+					}
+					if (stat.isDirectory()) linkDirectory(source, target);
+					else fs.symlinkSync(source, target);
+				}
+			}
+			const stagedAgents = path.join(stagedAppData, "agents");
+			fs.mkdirSync(stagedAgents, { mode: 0o700 });
+			fs.writeFileSync(path.join(stagedAgents, `${LEAN_AGENT_NAME}.md`), LEAN_AGENT_CONTENT, { mode: 0o600 });
+		} else if (fs.existsSync(appData)) {
+			linkDirectory(appData, stagedAppData);
+		}
 		const instructions = path.join(geminiHome, "GEMINI.md");
 		if (fs.existsSync(instructions)) fs.copyFileSync(instructions, path.join(staged, "GEMINI.md"));
 		if (fs.existsSync(globalConfigDir)) {

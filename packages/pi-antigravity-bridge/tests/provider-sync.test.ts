@@ -363,6 +363,30 @@ test("three consecutive warm-session rebuilds latch digestFallback", async () =>
 	});
 });
 
+test("sync-strict rebuilds from the pruned history on every rewrite, including a tool-result tail", async () => {
+	await withEnv({ AGY_HANDOFF: "sync-strict", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const h = harness(Array.from({ length: 6 }, (_, i) => ({ conversationId: `conv-${i}` })));
+		try {
+			await runTurn(h, [user("removed-log-A", 1)], SYS);
+			for (let i = 1; i <= 5; i++) {
+				const call: Message = { ...ownTurn("", 2), role: "assistant", content: [{ type: "toolCall", id: `c${i}`, name: "compress", arguments: { content: [{ summary: `summary-B-${i}` }] } }] } as Message;
+				const result: Message = { role: "toolResult", toolCallId: `c${i}`, toolName: "compress", content: [{ type: "text", text: "compressed" }], isError: false, timestamp: 3 };
+				const projected = [call, result];
+				if (i !== 5) projected.push(user("current-task-C", 4), user("context pressure reminder", 5));
+				await runTurn(h, projected, SYS);
+				const req = h.requests[i]!;
+				assert.equal(req.conversationId, null);
+				assert.ok(req.contextBlock?.text.includes(`summary-B-${i}`));
+				assert.ok(!JSON.stringify([req.prompt, req.contextBlock]).includes("removed-log-A"));
+				assert.ok(req.prompt.includes(i === 5 ? "continue" : "current-task-C"));
+			}
+			assert.ok(!h.logs.some((l) => l.event === "digest" || l.event === "sync-churn-fallback"));
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
 test("failure-induced rebuilds never latch the churn gate", async () => {
 	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "on" }, async () => {
 		const h = harness([

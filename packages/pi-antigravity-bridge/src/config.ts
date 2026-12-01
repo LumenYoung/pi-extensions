@@ -96,6 +96,13 @@ export interface AcpConfig {
 	 *  recover if the server process itself has a wedged socket.
 	 *  Env AGY_ACP_SESSION_RETRY wins over the file. */
 	sessionRetryOnTimeout: boolean;
+	/** Opt-in: stage a minimal custom agent (`pi-bridge-lean`, `tools: []`,
+	 *  `inheritMcp: true`) in the isolated ACP home and launch `agy acp` with
+	 *  `--agent pi-bridge-lean`. Drops Antigravity's built-in coding persona
+	 *  and native file/shell/subagent tools so all tool execution routes
+	 *  through Pi's MCP bridge via `call_mcp_tool`. Default false.
+	 *  Env AGY_ACP_LEAN_AGENT wins over the file. */
+	leanAgent: boolean;
 }
 
 export interface AgyConfig {
@@ -107,7 +114,7 @@ export interface AgyConfig {
 	/** Fresh-conversation handoff style. "digest" (default) ships the bounded
 	 *  context digest; "sync" ships canonical history checkpoints (ACP only —
 	 *  stream-json keeps the digest path regardless). AGY_HANDOFF=sync opts in. */
-	handoff: "digest" | "sync";
+	handoff: "digest" | "sync" | "sync-strict";
 	/** Fail-closed kill switch for provider turns. ON = every provider turn
 	 *  is refused visibly: the agy CLI has no review-only enforcement on any
 	 *  path (probed 2026-10-07, upstream #1181: plan mode stages a plan and
@@ -250,6 +257,7 @@ const DEFAULTS: AgyConfig = {
 		usageEstimate: "estimate",
 		sessionTimeoutMs: 20_000,
 		sessionRetryOnTimeout: false,
+		leanAgent: false,
 	},
 };
 
@@ -413,8 +421,8 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 				: "accept-edits";
 
 	const handoffRaw = (process.env.AGY_HANDOFF ?? file.handoff ?? DEFAULTS.handoff).toString().toLowerCase();
-	const handoff: "digest" | "sync" = handoffRaw === "sync" ? "sync" : handoffRaw === "digest" ? "digest" : (() => {
-		parseWarnings.push(`handoff: ${String(handoffRaw)} is not digest|sync; using ${DEFAULTS.handoff}`);
+	const handoff = handoffRaw === "sync" || handoffRaw === "digest" || handoffRaw === "sync-strict" ? handoffRaw : (() => {
+		parseWarnings.push(`handoff: ${String(handoffRaw)} is not digest|sync|sync-strict; using ${DEFAULTS.handoff}`);
 		return DEFAULTS.handoff;
 	})();
 
@@ -524,7 +532,11 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 	const sessionRetryOnTimeout = envSessionRetry !== undefined
 		? ["1", "true", "on"].includes(envSessionRetry.toLowerCase())
 		: parseBoolish(fileAcp.sessionRetryOnTimeout, "acp.sessionRetryOnTimeout", DEFAULTS.acp.sessionRetryOnTimeout, parseWarnings);
-	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout };
+	const envLeanAgent = process.env.AGY_ACP_LEAN_AGENT;
+	const leanAgent = envLeanAgent !== undefined
+		? ["1", "true", "on"].includes(envLeanAgent.toLowerCase())
+		: parseBoolish(fileAcp.leanAgent, "acp.leanAgent", DEFAULTS.acp.leanAgent, parseWarnings);
+	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout, leanAgent };
 
 	// Custom agent for stream-json turns (--agent). Env wins over the file
 	// (same pattern as mode). Normalized (trim/cap/control-strip); an empty
@@ -600,6 +612,10 @@ export function saveConfig(patch: ConfigPatch, configFile: string = configPath()
 			patchAcp?.sessionRetryOnTimeout
 				?? parseBoolishLiteral(fileAcp.sessionRetryOnTimeout)
 				?? DEFAULTS.acp.sessionRetryOnTimeout,
+		leanAgent:
+			patchAcp?.leanAgent
+				?? parseBoolishLiteral(fileAcp.leanAgent)
+				?? DEFAULTS.acp.leanAgent,
 	};
 	// The DEFAULTS 0 is a load-time placeholder (defaultTurnTimeoutMin resolves
 	// per TTY state); persisting it would flip absence into "cap disabled"

@@ -22,6 +22,7 @@ import { randomUUID } from "node:crypto";
 import type { UsageEstimate } from "../config.js";
 import { AcpConnection, type AcpMcpServer, type AcpPermissionRequest } from "./connection.js";
 import type { AcpPermissionHandler } from "./connection.js";
+import type { StageAgyHomeOptions } from "./home.js";
 import { JsonRpcTimeoutError } from "./jsonrpc.js";
 import { KNOWN_STOP_REASONS, mapStopReason, mapUpdate, TextAccumulator, type AcpEditDiff } from "./events.js";
 import { redactText } from "../redact.js";
@@ -73,6 +74,13 @@ export interface AcpDriverOptions {
 	/** Advanced: transparently retry session/new once on timeout while the
 	 *  connection is still alive. Default false. */
 	sessionRetryOnTimeout?: boolean | (() => boolean);
+	/** Opt-in lean custom agent (`pi-bridge-lean`, `tools: []`, `inheritMcp: true`).
+	 *  Changing this value between turns recycles the ACP connection so the
+	 *  spawned server matches `--agent` and staged home state. */
+	leanAgent?: boolean | (() => boolean);
+	/** Session bridge entry written into staged `config/mcp_config.json` when
+	 *  `leanAgent` is active. */
+	ownBridge?: () => StageAgyHomeOptions["ownBridge"];
 	log?: (msg: string, data?: unknown) => void;
 }
 
@@ -161,6 +169,7 @@ export class AcpDriver implements TurnDriver {
 	#serverVersion: string | undefined;
 	#lastSessionId: string | undefined;
 	#agentInfo: { name?: string; title?: string } | undefined;
+	#connSignature: string | undefined;
 
 	constructor(opts: AcpDriverOptions) {
 		this.#opts = opts;
@@ -616,14 +625,15 @@ export class AcpDriver implements TurnDriver {
 				const entry = turn.toolCalls.get(mapped.toolCallId);
 				turn.toolCalls.delete(mapped.toolCallId);
 				const name = entry?.name ?? "tool";
+				const mcpServer = mapped.mcpServer ?? entry?.mcpServer;
 				// Only native failures feed the silent-failure note: bridge tool
 				// errors are pi's own parking surface (the provider already surfaces
 				// them), not an agy-native tool the model failed to recover from.
-				if (!mapped.mcpServer) {
+				if (!mcpServer) {
 					turn.sawToolError = true;
 					turn.lastToolError = { name, message: mapped.message };
 				}
-				this.#emit(turn, { type: "tool_error", name, message: mapped.message, mcpServer: mapped.mcpServer ?? entry?.mcpServer, toolCallId: mapped.toolCallId });
+				this.#emit(turn, { type: "tool_error", name, message: mapped.message, mcpServer, toolCallId: mapped.toolCallId });
 				return;
 			}
 			case "replay_user":
@@ -671,7 +681,17 @@ export class AcpDriver implements TurnDriver {
 	}
 
 	#ensureConnection(request: DriverTurnRequest): Promise<AcpConnection> {
-		if (this.#conn?.alive) return Promise.resolve(this.#conn);
+		const leanOpt = this.#opts.leanAgent;
+		const leanAgent = Boolean(typeof leanOpt === "function" ? leanOpt() : leanOpt);
+		const ownBridge = leanAgent ? this.#opts.ownBridge?.() : undefined;
+		const signature = leanAgent ? `lean:${ownBridge?.port ?? "none"}` : "default";
+		if (this.#conn?.alive && this.#connSignature === signature) return Promise.resolve(this.#conn);
+		if (this.#conn?.alive) {
+			const old = this.#conn;
+			this.#conn = undefined;
+			this.#connSignature = undefined;
+			old.kill();
+		}
 		this.#generation += 1;
 		this.#state = "starting";
 		this.#stats.spawns += 1;
@@ -679,6 +699,8 @@ export class AcpDriver implements TurnDriver {
 			bin: typeof this.#opts.bin === "function" ? this.#opts.bin() : this.#opts.bin,
 			binArgs: typeof this.#opts.binArgs === "function" ? this.#opts.binArgs() : this.#opts.binArgs,
 			isolateHome: this.#opts.isolateHome,
+			leanAgent,
+			ownBridge,
 			extraEnv: this.#opts.extraEnv,
 			cwd: request.cwd,
 			mcpServers: this.#opts.mcpServers,
@@ -700,6 +722,7 @@ export class AcpDriver implements TurnDriver {
 			onExit: (info) => this.#onConnectionExit(conn, info),
 		});
 		this.#conn = conn;
+		this.#connSignature = signature;
 		this.#log("spawn", { bin: typeof this.#opts.bin === "function" ? this.#opts.bin() : this.#opts.bin });
 		return conn
 			.start()

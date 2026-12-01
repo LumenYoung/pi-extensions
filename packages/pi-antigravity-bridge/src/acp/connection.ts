@@ -20,7 +20,7 @@ import type { AgyUsage } from "../driver-types.js";
 import { redactText } from "../redact.js";
 import { JsonRpcResponseError, JsonRpcSession, JsonRpcTimeoutError } from "./jsonrpc.js";
 import { mergeGateGroupIntoAcpHome } from "../approval-hook.js";
-import { removeStagedAgyHome, stageAgyHome } from "./home.js";
+import { LEAN_AGENT_NAME, removeStagedAgyHome, stageAgyHome, type StageAgyHomeOptions } from "./home.js";
 
 export interface AcpMcpServer {
 	name: string;
@@ -51,6 +51,14 @@ export interface AcpConnectionOptions {
 	binArgs?: string[];
 	/** Native agy only: filter per-pid bridges out of inherited global MCP. */
 	isolateHome?: boolean | { geminiHome?: string; parentDir?: string };
+	/** Stage `<staged>/antigravity-cli/agents/pi-bridge-lean.md` and pass
+	 *  `--agent pi-bridge-lean` to `agy acp`. Suppresses per-session
+	 *  `mcpServers` because `inheritMcp: true` loads `ownBridge` from the
+	 *  staged `config/mcp_config.json`. */
+	leanAgent?: boolean;
+	/** Session bridge entry written into staged `config/mcp_config.json` when
+	 *  `leanAgent` is active. */
+	ownBridge?: StageAgyHomeOptions["ownBridge"];
 	extraEnv?: Record<string, string>;
 	log: (msg: string, data?: unknown) => void;
 	/** Verified `session/update` payloads (post-suppression). */
@@ -185,7 +193,11 @@ export class AcpConnection {
 		if (this.#child) return;
 		const args = [...(this.#opts.binArgs ?? [])];
 		if (this.#opts.isolateHome) {
-			this.#stagedHome = stageAgyHome(typeof this.#opts.isolateHome === "object" ? this.#opts.isolateHome : {});
+			const baseOpts = typeof this.#opts.isolateHome === "object" ? this.#opts.isolateHome : {};
+			this.#stagedHome = stageAgyHome({
+				...baseOpts,
+				...(this.#opts.leanAgent ? { leanAgent: true, ownBridge: this.#opts.ownBridge } : {}),
+			});
 			// Deliver this session's approval gate group into the staged home:
 			// the ACP server honors hooks from config/hooks.json there (issue
 			// #18). No-op when the gate is off. A merge failure must not leak
@@ -198,6 +210,9 @@ export class AcpConnection {
 				throw err;
 			}
 			args.push("--gemini-dir", this.#stagedHome);
+		}
+		if (this.#opts.leanAgent) {
+			args.push("--agent", LEAN_AGENT_NAME);
 		}
 		let child: ChildProcess;
 		try {
@@ -538,6 +553,7 @@ export class AcpConnection {
 	}
 
 	#mcpServers(): AcpMcpServer[] {
+		if (this.#opts.leanAgent) return [];
 		try {
 			return this.#opts.mcpServers?.() ?? [];
 		} catch {

@@ -117,7 +117,13 @@ class Realm implements BridgeRealm {
 
 	readonly streamSimple: BridgeStreamSimple = (model, context, options) => {
 		const member = this.#memberFor(options?.sessionId);
-		if (!member) return refusedStream(model, "Antigravity bridge: no live session in this process");
+		if (!member) {
+			const msg =
+				options?.sessionId && this.#members.size > 0
+					? `Antigravity bridge: no live bridge member for session '${options.sessionId}' (child session must load pi-antigravity-bridge)`
+					: "Antigravity bridge: no live session in this process";
+			return refusedStream(model, msg);
+		}
 		return member.port.streamSimple(model, context, options);
 	};
 
@@ -154,7 +160,13 @@ class Realm implements BridgeRealm {
 				if (id !== undefined && sessionId.startsWith(`${id}:`)) return members[i];
 			}
 		}
-		return members.length === 1 ? members[0] : undefined;
+		if (members.length !== 1) return undefined;
+		const sole = members[0];
+		// Never route an explicit unknown sessionId onto a sole member that already
+		// owns a different sessionId (prevents foreground subagents without the bridge
+		// extension from hijacking the parent's active driver and deadlocking).
+		if (!sessionId) return sole;
+		return sole.port.sessionId() === undefined ? sole : undefined;
 	}
 
 	async #attach(

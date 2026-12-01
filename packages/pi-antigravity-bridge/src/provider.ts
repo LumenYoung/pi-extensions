@@ -273,11 +273,23 @@ export const CODEMODE_NOTE =
 export const ACP_TOOL_NOTE =
 	"[ACP note: the Pi Bridge tools (read, ls, grep, find, edit, write, bash) are in your tool list; call them directly. For anything that may run longer than a minute use the Pi Bridge bash tool, never native run_command or execute: a silent native command running longer than five minutes is killed and its result is lost. Bridge bash calls are safe over long waits: the bridge answers STILL RUNNING with a callId and polling delivers the result even after many minutes. Keep native commands for short tasks only.]";
 
+/** Appended after the tool-priority note when ACP runs under the staged lean
+ *  agent (`acp.leanAgent: true`): native agy tools are stripped and every Pi
+ *  Bridge tool is dispatched through `call_mcp_tool` against the `pi-bridge-*`
+ *  server listed under `<mcp_servers>`. Includes concise parameter hints for
+ *  core Pi tools so the model can call them on the first turn without a schema
+ *  discovery round-trip. */
+export const ACP_LEAN_TOOL_NOTE =
+	"[ACP lean-agent note: native Antigravity file, shell, and subagent tools are disabled. Invoke every Pi Bridge tool via `call_mcp_tool` with `ServerName` set to the `pi-bridge-...` server shown under `<mcp_servers>`, `ToolName` set to the Pi tool name, and `Arguments` set to a JSON object. Bridge utility arguments: `bridge_tool_info` `{names: [\"*\"] | [\"tool\"]}`, `bridge_call_tool` `{name, arguments_json}` (JSON-encoded string), `bridge_poll_result` `{callId}`. Long-running `bash` calls are safe: when a bridge call returns STILL RUNNING with a `callId`, call `bridge_poll_result` via `call_mcp_tool` until it completes.]";
+
+export const ACP_LEAN_BUILTINS_NOTE =
+	"[ACP lean-agent builtin arguments: `read` `{path, offset?, limit?}`, `bash` `{command, timeout?}`, `edit` `{path, edits: [{oldText, newText}]}`, `write` `{path, content}`.]";
+
 export function buildFullPrompt(
 	systemPrompt: string | undefined,
 	digest: string,
 	prompt: string,
-	options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean },
+	options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean; acpLeanAgent?: boolean; acpLeanBuiltins?: boolean },
 ): string {
 	const parts: string[] = [];
 	if (systemPrompt) {
@@ -294,9 +306,14 @@ export function buildFullPrompt(
 
 /** Shared note composition for the system prompt block and the stream-json
  *  staged agent file (which concatenates the notes without buildFullPrompt). */
-function toolNotes(options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean }): string {
+function toolNotes(options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean; acpLeanAgent?: boolean; acpLeanBuiltins?: boolean }): string {
 	const parts = [TOOL_PRIORITY_NOTE];
-	if (options?.acpToolsDirect) parts.push(ACP_TOOL_NOTE);
+	if (options?.acpLeanAgent) {
+		parts.push(ACP_LEAN_TOOL_NOTE);
+		if (options.acpLeanBuiltins) parts.push(ACP_LEAN_BUILTINS_NOTE);
+	} else if (options?.acpToolsDirect) {
+		parts.push(ACP_TOOL_NOTE);
+	}
 	if (options?.codemodeOnly) parts.push(CODEMODE_NOTE);
 	return parts.join("\n\n");
 }
@@ -2040,7 +2057,9 @@ async function runTurnDriver(
 	} catch {
 		acpBashActive = true;
 	}
-	const acpToolsDirect = deps.engine === "acp" && config.bridgeTools === "all" && acpBashActive;
+	const acpLeanAgent = deps.engine === "acp" && Boolean(config.acp?.leanAgent) && config.bridgeTools !== "none";
+	const acpLeanBuiltins = acpLeanAgent && config.bridgeTools === "all" && acpBashActive;
+	const acpToolsDirect = deps.engine === "acp" && !acpLeanAgent && config.bridgeTools === "all" && acpBashActive;
 	// The sync orchestrator for THIS pass when the sync gate dispatched; the
 	// settle (and the park persist) sit outside the fresh-pass block, so the
 	// binding is function-level (the round-1 settle scope trap).
@@ -2198,25 +2217,28 @@ async function runTurnDriver(
 			steerCursors.set(key, { dispatchedAt: messageCount, deliveredThrough: 0 });
 		}
 		const handoffRuntime = deps.handoffRuntime;
-		const syncTurnRequested = config.handoff === "sync" && engine === "acp";
+		const strictSync = config.handoff === "sync-strict" && engine === "acp";
+		const syncTurnRequested = (config.handoff === "sync" || strictSync) && engine === "acp";
 		if (
 			syncTurnRequested &&
 			!ephemeral &&
 			!isContinuation &&
 			late.length === 0 &&
-			!resume &&
+			(!resume || strictSync) &&
 			!compactionResume &&
 			!redeliveryConversation &&
-			!existing?.sync?.digestFallback
+			(strictSync || !existing?.sync?.digestFallback)
 		) {
-			const turn = new AcpHistorySync(context.messages, existing, { isBacklogShape: isBacklogUserShape });
+			// A digest-latched record does not describe the current remote history.
+			const syncBase = strictSync && existing?.sync?.digestFallback ? null : existing;
+			const turn = new AcpHistorySync(context.messages, syncBase, { isBacklogShape: isBacklogUserShape });
 			syncTurn = turn;
 			deps.log?.(
 				"sync-plan",
 				{ key, kind: turn.plan.kind, reason: turn.plan.reason, fresh: turn.freshConversation, history: turn.plan.history.length },
 				"info",
 			);
-			if (existing && turn.plan.kind === "rebuild" && turn.plan.reason === "changed-prefix") {
+			if (!strictSync && existing && turn.plan.kind === "rebuild" && turn.plan.reason === "changed-prefix") {
 				// Count ONLY transcript churn (the checkpoint exists but the
 				// prefix moved: per-turn context-hook rewrites). Failure-induced
 				// rebuilds (invalidReason, unsettled submissions, first-enable
@@ -2239,7 +2261,7 @@ async function runTurnDriver(
 				// coordinator calls throw on invariants: both must fail the turn
 				// visibly, not surface as an unhandled rejection.
 				const input = turn.inputFor({
-					prompt: buildFullPrompt(sys, "", userPrompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect }) + stageImageNote(syncImages),
+					prompt: buildFullPrompt(sys, "", prompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect, acpLeanAgent, acpLeanBuiltins }) + stageImageNote(syncImages),
 					images: syncImages,
 				});
 				turn.bound(key);
@@ -2269,7 +2291,7 @@ async function runTurnDriver(
 						// history to a fresh conversation; the gate re-opens there.
 						const fresh = turn.loadFailed({
 							prompt:
-								buildFullPrompt(config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined, "", userPrompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect }) +
+								buildFullPrompt(config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined, "", prompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect, acpLeanAgent, acpLeanBuiltins }) +
 								stageImageNote(syncImages),
 							images: syncImages,
 						});
@@ -2442,7 +2464,7 @@ async function runTurnDriver(
 						// Both features off: the variant would equal the plain prompt.
 						if (!fbSys && !freshDigest?.text) return undefined;
 						return {
-							prompt: buildFullPrompt(fbSys, "", deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect }) + stageImageNote(runImages),
+							prompt: buildFullPrompt(fbSys, "", deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect, acpLeanAgent, acpLeanBuiltins }) + stageImageNote(runImages),
 							contextBlock: freshDigest?.text
 								? {
 										uri: `urn:pi-bridge:context-digest/fresh/${messageCount}`,
@@ -2459,7 +2481,7 @@ async function runTurnDriver(
 		const fullPrompt =
 			(late.length > 0 && !freshLate
 				? buildLateResultPrompt(late, deliveredPrompt || undefined)
-				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect }) +
+				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect, acpLeanAgent, acpLeanBuiltins }) +
 					(freshLate ? `\n\n${buildLateResultPrompt(late)}` : "")) +
 			stageImageNote(runImages);
 		if (!syncTurn) {

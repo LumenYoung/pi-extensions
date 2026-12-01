@@ -184,6 +184,10 @@ For isolation when running any agent that executes commands without a confirmati
 
 ### Environment variables
 
+On the `acp` engine, set `AGY_HANDOFF=sync-strict` when a Pi extension rewrites history (for example, active context compression). Ordinary turns reuse the agy conversation while the history prefix matches. A changed prefix starts a fresh conversation with Pi's retained messages instead of falling back to a short digest after repeated rebuilds. A tool already running finishes in its original session; this does not rewrite that session in place. Rebuilds must fit the sync frame budget (3 MiB).
+
+For a Gemini-compatible gateway, use agy's [API-key mode](https://antigravity.google/docs/install/): set `modelProvider` to `gemini` in the agy settings, and pass `GOOGLE_GEMINI_BASE_URL` and a gateway-issued `GEMINI_API_KEY` to the Pi process. This changes agy's **outgoing** model requests; it does not expose agy as an API server. An OpenAI-compatible `/v1` endpoint alone is not enough.
+
 | Variable | Purpose |
 | --- | --- |
 | `AGY_BIN` | Path to the agy binary. Defaults to `agy` on PATH. |
@@ -196,6 +200,7 @@ For isolation when running any agent that executes commands without a confirmati
 | `AGY_USAGE_ESTIMATE` | Fallback ACP token display when the server omits usage: `estimate` (default; live client-side per-delta estimates), `direct`, `off`. Exact server usage always wins. Wins over the config file. |
 | `AGY_ACP_SESSION_TIMEOUT_MS` | Timeout in ms for ACP `session/new`, `session/load`, `session/set_config_option`, and `session/close` (`1000`-`300000`, default `20000`). Wins over `config.acp.sessionTimeoutMs`. |
 | `AGY_ACP_SESSION_RETRY` | `1`/`true`/`on` to retry ACP `session/new` once on silent timeout while `agy acp` is alive (default off). Warning: doubles wait time on dead networks and may not clear a wedged socket. Wins over `config.acp.sessionRetryOnTimeout`. |
+| `AGY_ACP_LEAN_AGENT` | `1`/`true`/`on` to stage a minimal custom agent (`pi-bridge-lean`, `tools: []`, `inheritMcp: true`) in the isolated ACP home and launch `agy acp` with `--agent pi-bridge-lean` (default off). Strips Antigravity's built-in persona and native file/shell/subagent tools so all tools run through Pi's MCP bridge via `call_mcp_tool`. Wins over `config.acp.leanAgent`. |
 | `AGY_DEFAULT_MODEL` | Default model for the `AskAntigravity` tool: `flash`/`pro`/`gemini`, or an exact id such as `gemini-4-hydrogen`. Default `gemini-4-hydrogen`; the tier suffix rides `AGY_DEFAULT_THINKING`. Wins over the config file. |
 | `AGY_DEFAULT_THINKING` | Default thinking tier for the `AskAntigravity` tool: `low`/`medium`/`high`. Anything else falls back to `medium`. Wins over the config file. |
 | `AGY_DEBUG` | `1`/`true`/`on` writes the full trail to the daily log (driver lifecycle, raw bridge traffic). Default off: **only `error` records land on disk** - routine disk writes are zero for regular users, and warnings surface as UI toasts instead. |

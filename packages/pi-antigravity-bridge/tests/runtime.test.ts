@@ -385,3 +385,35 @@ test("an approval park with no streaming antigravity turn denies with the delega
 		await s1.leave();
 	}
 });
+
+test("bridgeRealm refuses a foreign sessionId instead of hijacking a sole member's active session", async () => {
+	withTmpAgentDir();
+	const realm = bridgeRealm();
+	let knownId: string | undefined = "sess-parent";
+	const parent = realm.join({
+		sessionId: () => knownId,
+		streamSimple: makeStream("from-parent"),
+		hasActiveTurn: () => true,
+		conversationId: () => "conv-parent",
+	});
+	try {
+		// Exact match and `${id}:` prefix still route to the sole member.
+		const own = await realm.streamSimple(dummyModel, { messages: [] } as unknown as TranscriptContext, { sessionId: "sess-parent" } as never).result();
+		const prefixed = await realm.streamSimple(dummyModel, { messages: [] } as unknown as TranscriptContext, { sessionId: "sess-parent:sub" } as never).result();
+		assert.equal((own.content[0] as { text: string }).text, "from-parent");
+		assert.equal((prefixed.content[0] as { text: string }).text, "from-parent");
+
+		// Foreign sessionId (e.g. a foreground subagent that did not load the bridge) fails fast instead of deadlocking.
+		const foreign = await realm.streamSimple(dummyModel, { messages: [] } as unknown as TranscriptContext, { sessionId: "sess-child" } as never).result();
+		assert.equal(foreign.stopReason, "error");
+		assert.match(foreign.errorMessage ?? "", /sess-child/);
+		assert.match(foreign.errorMessage ?? "", /pi-antigravity-bridge/);
+
+		// Before session_start populates the sole member's sessionId, fallback remains allowed.
+		knownId = undefined;
+		const early = await realm.streamSimple(dummyModel, { messages: [] } as unknown as TranscriptContext, { sessionId: "sess-early" } as never).result();
+		assert.equal((early.content[0] as { text: string }).text, "from-parent");
+	} finally {
+		await parent.leave();
+	}
+});
