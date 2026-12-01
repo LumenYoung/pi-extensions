@@ -44,7 +44,7 @@ import { AcpHistorySync, OutboundFrameBudgetError } from "./acp/history-sync.js"
 import { SessionStore } from "./sessions.js";
 import { detectQuotaNotice, quotaErrorMessage } from "./quota-notice.js";
 import { redactText } from "./redact.js";
-import { loadConfig } from "./config.js";
+import { historyOverflowDir, loadConfig } from "./config.js";
 import { GATE_MARKER, mapNativeToShadow, stripMarkerFields } from "./approval-gate.js";
 import type { ApprovalDecision, ApprovalPayload, ApprovalParkApi } from "./mcp-server.js";
 import path from "node:path";
@@ -2317,7 +2317,10 @@ async function runTurnDriver(
 		) {
 			// A digest-latched record does not describe the current remote history.
 			const syncBase = strictSync && existing?.sync?.digestFallback ? null : existing;
-			const turn = new AcpHistorySync(context.messages, syncBase, { isBacklogShape: isBacklogUserShape });
+			const turn = new AcpHistorySync(context.messages, syncBase, {
+				isBacklogShape: isBacklogUserShape,
+				overflowDir: historyOverflowDir(),
+			});
 			syncTurn = turn;
 			deps.log?.(
 				"sync-plan",
@@ -2357,6 +2360,9 @@ async function runTurnDriver(
 						"warn",
 					);
 				}
+				if (input.trimmedHistory) {
+					deps.log?.("sync-history-text-trimmed", { key, ...input.trimmedHistory }, "warn");
+				}
 				turn.bound(key);
 				turn.dispatching();
 				handle = await deps.driver.run({
@@ -2394,6 +2400,9 @@ async function runTurnDriver(
 								{ key, dropped: fresh.trimmedHistoryImages, kept: fresh.images?.length ?? 0, loadFailed: true },
 								"warn",
 							);
+						}
+						if (fresh.trimmedHistory) {
+							deps.log?.("sync-history-text-trimmed", { key, ...fresh.trimmedHistory, loadFailed: true }, "warn");
 						}
 						// Re-arm the settle: loadFailed invalidated and re-planned
 						// (phase syncing), and the swap prompt below is the turn's

@@ -435,18 +435,24 @@ test("a load failure re-arms and settles terminal on the fresh conversation", as
 	});
 });
 
-test("an over-budget history finalizes the turn with a dispatch error", async () => {
+test("an over-budget history is trimmed to the 180 KiB text budget with a lossless snapshot instead of failing", async () => {
 	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
-		// The production-real shape: the oversize rides in the framed HISTORY
-		// (resource block), not the prompt. The dispatch must hard-fail
-		// visibly, not hang the stream; runTurn resolving is the no-hang proof.
+		// Oversized history rides in the framed HISTORY (resource block), not the
+		// current prompt: inputFor trims it under agy_acp_server's ~180 KiB
+		// single-request <USER_REQUEST> ceiling, writes the lossless snapshot to
+		// history-overflow, and dispatches cleanly instead of deadlocking the turn.
 		const h = harness([{ conversationId: "conv-x" }]);
 		try {
 			await runTurn(h, [user("y".repeat(3 * 1024 * 1024 + 4000), 1), ownTurn("r", 2), user("question", 3)], "");
-			const terr = h.logs.find((l) => l.event === "turn-error");
-			assert.ok(terr && (terr.data as { reason?: string })?.reason === "dispatch-failed", "the dispatch failure logged");
-			assert.ok(String((terr.data as { error?: string })?.error).includes("outbound frame budget"), "the refusal names the budget");
-			assert.ok(!h.requests.length, "the oversized frame never reached the driver");
+			const trimmed = h.logs.find((l) => l.event === "sync-history-text-trimmed");
+			assert.ok(trimmed, "the history-text trim event logged");
+			const snapshotPath = (trimmed.data as { snapshotPath?: string })?.snapshotPath;
+			assert.ok(snapshotPath && fs.existsSync(snapshotPath), "lossless overflow snapshot persisted");
+			assert.equal(h.requests.length, 1, "the trimmed turn dispatched to the driver");
+			const req = h.requests[0]!;
+			const sentBytes = Buffer.byteLength(req.prompt, "utf8") + Buffer.byteLength(req.contextBlock?.text ?? "", "utf8");
+			assert.ok(sentBytes <= 180 * 1024, `sent text (${sentBytes} bytes) stays within 180 KiB ceiling`);
+			assert.ok(req.contextBlock?.text.includes(snapshotPath), "context block references the snapshot path");
 		} finally {
 			cleanup(h);
 		}

@@ -40,6 +40,12 @@ export function logsDir(agentDir: string = getAgentDir()): string {
 	return path.join(extensionsDataDir(agentDir), "logs");
 }
 
+/** Lossless history overflow snapshots written when an ACP rebuild exceeds
+ *  agy_acp_server's single-request <USER_REQUEST> text ceiling (~180 KiB). */
+export function historyOverflowDir(agentDir: string = getAgentDir()): string {
+	return path.join(extensionsDataDir(agentDir), "history-overflow");
+}
+
 /** Native `agy acp` is the default for new installs; stream-json remains
  *  a fully supported fallback. */
 export type Engine = "stream-json" | "acp";

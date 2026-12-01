@@ -129,3 +129,82 @@ describe("historyInput and serializeHistory", () => {
 		expect(JSON.parse(lines[3])).toMatchObject({ role: "user" });
 	});
 });
+
+describe("observation-pack placeholder hash equivalence", () => {
+	const obsIdFor = (toolName: string, toolCallId: string, rawText: string) =>
+		`obs_${sha(`${toolName}\0${toolCallId}\0${sha(rawText)}`).slice(0, 24)}`;
+
+	const makePlaceholder = (id: string, toolName: string, originalBytes: number) =>
+		[
+			"[large tool result replaced after its first 2 provider requests]",
+			`id: ${id}`,
+			`tool: ${toolName}`,
+			`original_bytes: ${originalBytes}`,
+			"original_lines: 400",
+			"estimated_tokens: 3000",
+			`retrieve: call obs_recall with {"id":"${id}","offset":0}; continue with returned next_offset`,
+			"[first complete lines, up to 512 bytes]",
+			"head...",
+			"[middle omitted; last complete lines, up to 512 bytes]",
+			"tail...",
+			`[${originalBytes} original bytes omitted]`,
+		].join("\n");
+
+	it("hashes a >10 KiB pure-text toolResult identically to its observation-pack placeholder", () => {
+		const rawChunk1 = "line-a\n".repeat(1600); // > 10 KiB
+		const rawChunk2 = '<acp tokens="3.0K" type="bash">m00010</acp>';
+		const rawCombined = `${rawChunk1}\n${rawChunk2}`;
+		const id = obsIdFor("bash", "call-1", rawCombined);
+
+		const fullMsg: Message = {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "bash",
+			isError: false,
+			content: [
+				{ type: "text", text: rawChunk1 },
+				{ type: "text", text: rawChunk2 },
+			],
+			timestamp: 100,
+		};
+		const placeholderMsg: Message = {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "bash",
+			isError: false,
+			content: [{ type: "text", text: makePlaceholder(id, "bash", Buffer.byteLength(rawCombined, "utf8")) }],
+			timestamp: 100,
+		};
+
+		const fullProj = projectHistory([user("run", 1), assistant("ok", 2), fullMsg]);
+		const packedProj = projectHistory([user("run", 1), assistant("ok", 2), placeholderMsg]);
+
+		expect(packedProj.entries[2]!.hash).toBe(fullProj.entries[2]!.hash);
+		expect(packedProj.entries[2]!.id).toBe(fullProj.entries[2]!.id);
+		expect(packedProj.prefixes).toEqual(fullProj.prefixes);
+		expect(matchesCheckpoint(packedProj, historyCheckpoint(fullProj))).toBe(true);
+		// Serialization still emits the compact placeholder, not the full payload.
+		expect(serializeHistory(packedProj.entries)).toContain(`id: ${id}`);
+		expect(serializeHistory(packedProj.entries)!.length).toBeLessThan(2000);
+	});
+
+	it("still changes the hash when >10 KiB content is genuinely altered or placeholder tool mismatches", () => {
+		const rawA = "alpha\n".repeat(2000);
+		const rawB = "beta!\n".repeat(2000);
+		const idA = obsIdFor("read", "c1", rawA);
+		const tr = (text: string, toolName = "read"): Message => ({
+			role: "toolResult",
+			toolCallId: "c1",
+			toolName,
+			isError: false,
+			content: [{ type: "text", text }],
+			timestamp: 10,
+		});
+
+		const pA = projectHistory([tr(rawA)]);
+		const pB = projectHistory([tr(rawB)]);
+		const pWrongTool = projectHistory([tr(makePlaceholder(idA, "bash", rawA.length), "read")]);
+		expect(pA.entries[0]!.hash).not.toBe(pB.entries[0]!.hash);
+		expect(pA.entries[0]!.hash).not.toBe(pWrongTool.entries[0]!.hash);
+	});
+});

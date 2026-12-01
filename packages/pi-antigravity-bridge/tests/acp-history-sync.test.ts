@@ -9,11 +9,15 @@
 // Run: npm test
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Message } from "@earendil-works/pi-ai";
 import { historyCheckpoint, projectHistory, semanticMessageHash, serializeHistory } from "../src/history-projection.js";
 import type { AgySession } from "../src/sessions.js";
-import { AcpHistorySync } from "../src/acp/history-sync.js";
+import { AcpHistorySync, USER_REQUEST_TEXT_BUDGET_BYTES } from "../src/acp/history-sync.js";
 
 const user = (text: string, ts = 1000): Message => ({ role: "user", content: text, timestamp: ts });
 const assistant = (text: string, ts = 2000, stopReason = "stop"): Message => ({
@@ -390,5 +394,186 @@ describe("AcpHistorySync load-failure re-arm", () => {
 		const snap = sync.record();
 		expect(snap.conversationId).toBe("conv-fresh");
 		expect(snap.sync?.checkpoint).toBeDefined();
+	});
+});
+
+describe("AcpHistorySync observation-pack compatibility", () => {
+	const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+
+	it("keeps a warm session continuing (no rebuild) and parked continuation resuming after observation-pack replaces >10 KiB toolResult", () => {
+		const bigOut = "payload-row-0123456789\n".repeat(600); // ~13.8 KiB
+		const obsId = `obs_${sha(`bash\0tc1\0${sha(bigOut)}`).slice(0, 24)}`;
+		const fullTr: Message = {
+			role: "toolResult",
+			toolCallId: "tc1",
+			toolName: "bash",
+			isError: false,
+			content: [{ type: "text", text: bigOut }],
+			timestamp: 3,
+		};
+		const packedTr: Message = {
+			role: "toolResult",
+			toolCallId: "tc1",
+			toolName: "bash",
+			isError: false,
+			content: [
+				{
+					type: "text",
+					text: `[large tool result replaced after its first 2 provider requests]\nid: ${obsId}\ntool: bash\noriginal_bytes: ${Buffer.byteLength(bigOut, "utf8")}\n`,
+				},
+			],
+			timestamp: 3,
+		};
+
+		// Turn 1 confirms fullTr inside warm session conv-warm.
+		const a1 = assistant("called bash", 2);
+		const a2 = assistant("analyzed output", 4);
+		const req1: Message[] = [user("run", 1), a1, fullTr];
+		const sync1 = new AcpHistorySync(req1, undefined);
+		sync1.bound("t1");
+		sync1.dispatching();
+		sync1.terminal(req1, a2, "conv-warm");
+		const saved = sync1.record();
+
+		// Turn 2: observation-pack rewrites fullTr -> packedTr in place.
+		const req2: Message[] = [user("run", 1), a1, packedTr, a2, user("follow up", 5)];
+		const sync2 = new AcpHistorySync(req2, { ...saved, conversationId: "conv-warm" });
+		expect(sync2.plan.kind).toBe("continue");
+		expect(sync2.boundConversationId).toBe("conv-warm");
+
+		// Parked continuation case: observation-pack replaces while parked -> still resumes cleanly.
+		const syncPark = new AcpHistorySync(req1, undefined);
+		syncPark.bound("t-park");
+		syncPark.dispatching();
+		const call = assistant("calling next", 4);
+		syncPark.park(req1, call);
+		const parkedEcho: Message[] = [user("run", 1), a1, packedTr, call, { role: "toolResult", toolCallId: "tc2", toolName: "read", isError: false, content: [{ type: "text", text: "ok" }], timestamp: 5 }];
+		const resumed = new AcpHistorySync(parkedEcho, { ...syncPark.record(), conversationId: "conv-park" }, { continuation: true });
+		expect(resumed.plan.kind).toBe("resume");
+	});
+});
+
+describe("AcpHistorySync 180 KiB user-request text budget & overflow snapshot", () => {
+	const compressCall = (id: string, summary: string, ts: number): Message => ({
+		role: "assistant",
+		content: [{ type: "toolCall", id, name: "compress", arguments: { content: [{ startId: "m00001", endId: "m00010", topic: "T", summary }] } }],
+		api: "agy-bridge" as never,
+		provider: "antigravity" as never,
+		model: "m",
+		usage: {} as never,
+		stopReason: "toolUse" as never,
+		timestamp: ts,
+	});
+	const compressRes = (id: string, text: string, isError: boolean, ts: number): Message => ({
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "compress",
+		isError,
+		content: [{ type: "text", text }],
+		timestamp: ts,
+	});
+
+	it("preserves compression summaries + newest tail, writes lossless snapshot, compacts giant entries, and drops omitted-entry images", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-history-overflow-"));
+		try {
+			const oldImg = Buffer.alloc(1000, 0x31).toString("base64");
+			const newImg = Buffer.alloc(1000, 0x32).toString("base64");
+			const messages: Message[] = [
+				// Summary anchor #1 (must survive!)
+				compressCall("cmp-ok", "KEY_SUMMARY_ANCHOR_V1: verified architecture decision XYZ", 1),
+				compressRes("cmp-ok", "▣ ACP | blocks: b1=m00001-m00010", false, 2),
+				// Failed compress call (should NOT be treated as summary anchor)
+				compressCall("cmp-bad", "BROKEN_COMPRESS_CALL_SHOULD_NOT_BE_PRIORITIZED", 3),
+				compressRes("cmp-bad", "Invalid arguments for tool compress", true, 4),
+				// Old uncompressed entry with an image (should be omitted + its image dropped)
+				{
+					role: "toolResult",
+					toolCallId: "old-img",
+					toolName: "read",
+					isError: false,
+					content: [
+						{ type: "text", text: "OLD_OMITTED_MARKER " + "o".repeat(8000) },
+						{ type: "image", data: oldImg, mimeType: "image/png" },
+					],
+					timestamp: 5,
+				},
+			];
+			// Fill middle with >220 KiB of uncompressed exploration turns
+			for (let i = 0; i < 28; i++) {
+				messages.push(user(`middle-turn-${i} ` + "m".repeat(4000), 10 + i * 2));
+				messages.push(assistant(`middle-reply-${i} ` + "r".repeat(4000), 11 + i * 2));
+			}
+			// Add one oversized single recent entry (> 24 KiB) + newest turns + recent image
+			messages.push({
+				role: "toolResult",
+				toolCallId: "giant-recent",
+				toolName: "read",
+				isError: false,
+				content: [{ type: "text", text: "GIANT_HEAD_TOKEN " + "g".repeat(26000) + " GIANT_TAIL_TOKEN" }],
+				timestamp: 200,
+			});
+			messages.push({
+				role: "toolResult",
+				toolCallId: "new-img",
+				toolName: "read",
+				isError: false,
+				content: [
+					{ type: "text", text: "RECENT_KEPT_IMAGE_ENTRY" },
+					{ type: "image", data: newImg, mimeType: "image/png" },
+				],
+				timestamp: 201,
+			});
+			messages.push(assistant("FINAL_RECENT_ASSISTANT_REPLY", 202));
+			messages.push(user("current question", 203));
+
+			const prompt = "system-prompt-placeholder\n" + "s".repeat(30_000) + "\ncurrent question";
+			const sync = new AcpHistorySync(messages, undefined, { overflowDir: tmpDir });
+			const input = sync.inputFor({ prompt });
+
+			expect(input.trimmedHistory).toBeDefined();
+			expect(input.contextBlock?.text).toBeDefined();
+			const totalTextBytes = Buffer.byteLength(prompt, "utf8") + Buffer.byteLength(input.contextBlock!.text, "utf8");
+			expect(totalTextBytes).toBeLessThanOrEqual(USER_REQUEST_TEXT_BUDGET_BYTES);
+
+			// Valid compress summary + result preserved
+			expect(input.contextBlock!.text).toContain("KEY_SUMMARY_ANCHOR_V1");
+			expect(input.contextBlock!.text).toContain("b1=m00001-m00010");
+			// Failed compress & old omitted middle dropped
+			expect(input.contextBlock!.text).not.toContain("BROKEN_COMPRESS_CALL_SHOULD_NOT_BE_PRIORITIZED");
+			expect(input.contextBlock!.text).not.toContain("OLD_OMITTED_MARKER");
+			// Giant recent entry compacted rather than evicting tail, preserving head + tail
+			expect(input.contextBlock!.text).toContain("GIANT_HEAD_TOKEN");
+			expect(input.contextBlock!.text).toContain("GIANT_TAIL_TOKEN");
+			expect(input.trimmedHistory!.compactedEntries).toBeGreaterThanOrEqual(1);
+			// Newest turns preserved
+			expect(input.contextBlock!.text).toContain("RECENT_KEPT_IMAGE_ENTRY");
+			expect(input.contextBlock!.text).toContain("FINAL_RECENT_ASSISTANT_REPLY");
+			// Omitted entry's image dropped; kept entry's image preserved
+			expect(input.images).toEqual([{ data: newImg, mimeType: "image/png" }]);
+			// Lossless snapshot written to disk and referenced in banner
+			const snapPath = input.trimmedHistory!.snapshotPath;
+			expect(snapPath).toBeDefined();
+			expect(fs.existsSync(snapPath!)).toBe(true);
+			expect(input.contextBlock!.text).toContain(snapPath!);
+			const fullSnap = fs.readFileSync(snapPath!, "utf8");
+			expect(fullSnap).toContain("OLD_OMITTED_MARKER");
+			expect(fullSnap).toContain("g".repeat(26000));
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("does not trim or write snapshots when rebuilt history fits under the 180 KiB budget", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-history-under-"));
+		try {
+			const messages: Message[] = [user("hello", 1), assistant("world", 2), user("next", 3)];
+			const sync = new AcpHistorySync(messages, undefined, { overflowDir: tmpDir });
+			const input = sync.inputFor({ prompt: "next" });
+			expect(input.trimmedHistory).toBeUndefined();
+			expect(input.contextBlock?.text).toBe(serializeHistory(sync.plan.history));
+			expect(fs.readdirSync(tmpDir)).toEqual([]);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

@@ -12,12 +12,26 @@ import { projectHistory, type HistoryProjection } from "../history-projection.js
 import { SessionSyncCoordinator, type HistorySyncPlan, type SessionSyncState, type SyncOptions } from "../history-sync.js";
 import type { AgySession } from "../sessions.js";
 import type { Message } from "@earendil-works/pi-ai";
+import {
+	fitHistoryToUserRequestBudget,
+	USER_REQUEST_TEXT_BUDGET_BYTES,
+	type TrimmedHistorySummary,
+} from "./history-budget.js";
+
+export { USER_REQUEST_TEXT_BUDGET_BYTES, type TrimmedHistorySummary };
 
 /** Thrown by inputFor when the framed turn would exceed the outbound budget;
  *  the provider uses it to report a budget refusal without string matching. */
 export class OutboundFrameBudgetError extends Error {}
 
-export interface AcpHistorySyncOptions extends SyncOptions {}
+export interface AcpHistorySyncOptions extends SyncOptions {
+	/** Directory where full lossless rebuilt history snapshots are written when
+	 *  rebuilt history exceeds agy_acp_server's ~180 KiB single-request text
+	 *  budget. Omitted in pure/in-memory unit tests. */
+	overflowDir?: string;
+	/** Override for the single-request <USER_REQUEST> text budget (bytes). */
+	userRequestTextBudgetBytes?: number;
+}
 
 export interface SyncTurnOutcome {
 	ok: boolean;
@@ -36,6 +50,9 @@ export interface SyncInput {
 	/** Number of oldest historical image attachments omitted to fit the
 	 *  outbound frame budget (set only when trimming occurred). */
 	trimmedHistoryImages?: number;
+	/** Details when rebuilt history text was trimmed to fit agy_acp_server's
+	 *  single-request <USER_REQUEST> text ceiling (~180 KiB). */
+	trimmedHistory?: TrimmedHistorySummary;
 }
 
 export type SyncFinishResult = { settled: "terminal" } | { settled: "invalidated"; reason: string };
@@ -148,10 +165,21 @@ export class AcpHistorySync {
 	 *  or truncating text history. Hard-fails if the frame still exceeds the
 	 *  budget after all historical images are omitted. */
 	inputFor(request: { prompt: string; images?: Array<{ data: string; mimeType: string }> }): SyncInput {
+		const promptBytes = Buffer.byteLength(request.prompt, "utf8");
+		const historyFit =
+			this.#plan.history.length > 0 && this.#plan.embeddedContext
+				? fitHistoryToUserRequestBudget(this.#plan.history, this.#plan.embeddedContext, promptBytes, {
+						overflowDir: this.#options.overflowDir,
+						userRequestTextBudgetBytes: this.#options.userRequestTextBudgetBytes,
+					})
+				: undefined;
+		const keptEntryIds = historyFit?.keptEntryIds;
+
 		const requestImages = [...(request.images ?? [])];
 		const seen = new Set(requestImages.map((image) => image.mimeType + ":" + image.data));
 		const historyImages: Array<{ data: string; mimeType: string; sha256: string }> = [];
 		for (const image of this.#plan.historyImages) {
+			if (keptEntryIds && !keptEntryIds.has(image.entryId)) continue;
 			const key = image.mimeType + ":" + image.data;
 			if (seen.has(key)) continue;
 			seen.add(key);
@@ -165,8 +193,8 @@ export class AcpHistorySync {
 				...keptHistory.map(({ data, mimeType }) => ({ data, mimeType })),
 			];
 			const input: SyncInput = { prompt: request.prompt, ...(images.length ? { images } : {}) };
-			if (this.#plan.history.length > 0 && this.#plan.embeddedContext) {
-				let text = this.#plan.embeddedContext;
+			if (historyFit?.text) {
+				let text = historyFit.text;
 				if (droppedCount > 0) {
 					const omitted = historyImages
 						.slice(0, droppedCount)
@@ -178,6 +206,7 @@ export class AcpHistorySync {
 				input.contextBlock = { uri: HISTORY_URI, text };
 			}
 			if (droppedCount > 0) input.trimmedHistoryImages = droppedCount;
+			if (historyFit?.trimmed) input.trimmedHistory = historyFit.trimmed;
 			return input;
 		};
 		const frameBytes = (candidate: SyncInput): number => {
