@@ -33,6 +33,9 @@ export interface SyncInput {
 	prompt: string;
 	images?: Array<{ data: string; mimeType: string }>;
 	contextBlock?: { uri: string; text: string };
+	/** Number of oldest historical image attachments omitted to fit the
+	 *  outbound frame budget (set only when trimming occurred). */
+	trimmedHistoryImages?: number;
 }
 
 export type SyncFinishResult = { settled: "terminal" } | { settled: "invalidated"; reason: string };
@@ -139,21 +142,61 @@ export class AcpHistorySync {
 
 	/** Assemble the driver turn input: prompt, request + deduped history
 	 *  images, and the framed history resource block when history is owed.
-	 *  Hard-fails over the frame budget — history is never truncated. */
+	 *  When historical image attachments push the frame past the outbound
+	 *  budget, omits the oldest historical images first (keeping their JSONL
+	 *  sha256 placeholders intact) while never touching current-request images
+	 *  or truncating text history. Hard-fails if the frame still exceeds the
+	 *  budget after all historical images are omitted. */
 	inputFor(request: { prompt: string; images?: Array<{ data: string; mimeType: string }> }): SyncInput {
-		const images = [...(request.images ?? [])];
-		const seen = new Set(images.map((image) => image.mimeType + ":" + image.data));
+		const requestImages = [...(request.images ?? [])];
+		const seen = new Set(requestImages.map((image) => image.mimeType + ":" + image.data));
+		const historyImages: Array<{ data: string; mimeType: string; sha256: string }> = [];
 		for (const image of this.#plan.historyImages) {
 			const key = image.mimeType + ":" + image.data;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			images.push({ data: image.data, mimeType: image.mimeType });
+			historyImages.push({ data: image.data, mimeType: image.mimeType, sha256: image.sha256 });
 		}
-		const input: SyncInput = { prompt: request.prompt, ...(images.length ? { images } : {}) };
-		if (this.#plan.history.length > 0 && this.#plan.embeddedContext) {
-			input.contextBlock = { uri: HISTORY_URI, text: this.#plan.embeddedContext };
+		const buildInput = (keptHistoryCount: number): SyncInput => {
+			const droppedCount = historyImages.length - keptHistoryCount;
+			const keptHistory = droppedCount > 0 ? historyImages.slice(droppedCount) : historyImages;
+			const images = [
+				...requestImages,
+				...keptHistory.map(({ data, mimeType }) => ({ data, mimeType })),
+			];
+			const input: SyncInput = { prompt: request.prompt, ...(images.length ? { images } : {}) };
+			if (this.#plan.history.length > 0 && this.#plan.embeddedContext) {
+				let text = this.#plan.embeddedContext;
+				if (droppedCount > 0) {
+					const omitted = historyImages
+						.slice(0, droppedCount)
+						.map((img) => img.sha256.slice(0, 12))
+						.join(", ");
+					const note = `Note: ${droppedCount} oldest historical image attachment(s) (sha256: ${omitted}) were omitted to stay within the 3 MiB outbound frame budget; their placeholders remain in the JSONL below and can be re-read from disk if needed.`;
+					text = `${note}\n${text}`;
+				}
+				input.contextBlock = { uri: HISTORY_URI, text };
+			}
+			if (droppedCount > 0) input.trimmedHistoryImages = droppedCount;
+			return input;
+		};
+		const frameBytes = (candidate: SyncInput): number => {
+			const wire = {
+				prompt: candidate.prompt,
+				...(candidate.images ? { images: candidate.images } : {}),
+				...(candidate.contextBlock ? { contextBlock: candidate.contextBlock } : {}),
+			};
+			return Buffer.byteLength(JSON.stringify(wire)) + FRAME_MARGIN_BYTES;
+		};
+
+		let keptHistoryCount = historyImages.length;
+		let input = buildInput(keptHistoryCount);
+		let bytes = frameBytes(input);
+		while (bytes > OUTBOUND_FRAME_BUDGET_BYTES && keptHistoryCount > 0) {
+			keptHistoryCount -= 1;
+			input = buildInput(keptHistoryCount);
+			bytes = frameBytes(input);
 		}
-		const bytes = Buffer.byteLength(JSON.stringify(input)) + FRAME_MARGIN_BYTES;
 		if (bytes > OUTBOUND_FRAME_BUDGET_BYTES) {
 			throw new OutboundFrameBudgetError(
 				`history-sync input exceeds the outbound frame budget (${bytes} bytes); compact the session to shrink history, or shorten the prompt, then retry`,

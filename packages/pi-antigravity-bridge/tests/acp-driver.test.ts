@@ -763,7 +763,7 @@ describe("acp/driver timers", () => {
 		run.cleanup();
 	});
 
-	test("contextBlock rides as an embeddedContext resource block before the text", async () => {
+	test("contextBlock rides as an embeddedContext resource block after the text prompt", async () => {
 		const run = await runDriver("happy", {
 			prompt: "What is the digest?",
 			contextBlock: {
@@ -778,10 +778,12 @@ describe("acp/driver timers", () => {
 			params: { prompt: Array<Record<string, unknown>> };
 		};
 		assert.ok(promptReq, "session/prompt in the request log");
-		// Resource block sits between any images and the text question.
+		// Text prompt sits before the resource block so tail-truncation of an
+		// oversized embedded context in agy_acp_server cannot clip off the
+		// system prompt or current user request.
 		const kinds = promptReq.params.prompt.map((b) => b.type);
-		assert.deepEqual(kinds, ["resource", "text"]);
-		const resource = promptReq.params.prompt[0] as {
+		assert.deepEqual(kinds, ["text", "resource"]);
+		const resource = promptReq.params.prompt[1] as {
 			resource: { uri: string; mimeType: string; text: string };
 		};
 		assert.equal(resource.resource.uri, "urn:pi-bridge:context-digest");

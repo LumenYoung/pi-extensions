@@ -376,12 +376,17 @@ export class AcpConnection {
 		images: Array<{ data: string; mimeType: string }> = [],
 		contextBlock?: { uri: string; text: string },
 	): Promise<{ stopReason: string; usage?: AgyUsage }> {
-		// Block order: images, then the embedded-context resource (pi-side
-		// digest), then the text question last (it refers to everything before
-		// it). Shapes per the ACP v1 content-block schema; embeddedContext is
-		// advertised in promptCapabilities (verified run 5).
+		// Block order: images, then the text prompt (system prompt + current
+		// user input), then the embedded-context resource last. agy_acp_server
+		// renders all prompt blocks into a single <USER_REQUEST> and truncates
+		// from the tail past its internal cap (~192 KiB, live-probed
+		// 2026-12-01); placing text before the resource guarantees a large
+		// history/digest block can never clip off the current user prompt or
+		// Pi system prompt. Shapes per the ACP v1 content-block schema;
+		// embeddedContext is advertised in promptCapabilities (verified run 5).
 		const blocks: Array<Record<string, unknown>> = [
 			...images.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType })),
+			{ type: "text", text },
 		];
 		if (contextBlock) {
 			blocks.push({
@@ -393,7 +398,6 @@ export class AcpConnection {
 				},
 			});
 		}
-		blocks.push({ type: "text", text });
 		const result = (await this.request("session/prompt", {
 			sessionId,
 			prompt: blocks,

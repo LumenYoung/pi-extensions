@@ -132,6 +132,35 @@ function isBacklogUserShape(text: string): boolean {
 	return text.includes(COMPACTION_MARKER) || text.startsWith(BRANCH_SUMMARY_PREFIX) || text.startsWith(BASH_RUN_PREFIX);
 }
 
+const ACP_NUDGE_PREFIXES = [
+	"This is an efficiency nudge to compress early",
+	"⚠️ Context limit reached — compress now.",
+];
+const ACP_TIER_TRIGGER_RE = /^\[(?:EMERGENCY — )?TIER [23] (?:DISTILLATION|CONDENSATION)(?: TRIGGER)?\]/m;
+
+/** Synthetic role:"user" messages injected transiently by active-context-pruning
+ *  extensions (e.g. billion-context-pi nudges and degeneration recovery notices).
+ *  They are not real user steering inputs and must not trigger post-turn
+ *  steered-redelivery self-wakeups or inline steering attachments. Pure;
+ *  exported for tests. */
+export function isAcpSyntheticUserMessage(text: string): boolean {
+	const trimmed = text.trimStart();
+	if (!trimmed) return false;
+	if (trimmed.startsWith("[ACP recovery notice] ")) return true;
+	const hasNudgeBody =
+		trimmed.includes("Compressible ranges (") ||
+		trimmed.includes("[No specific ranges detected") ||
+		trimmed.includes("Target tier-1 blocks to distill (") ||
+		trimmed.includes("Target tier-2 blocks to distill (") ||
+		ACP_TIER_TRIGGER_RE.test(trimmed);
+	if (!hasNudgeBody) return false;
+	return (
+		ACP_NUDGE_PREFIXES.some((prefix) => trimmed.startsWith(prefix)) ||
+		trimmed.startsWith("Context breakdown: ") ||
+		ACP_TIER_TRIGGER_RE.test(trimmed)
+	);
+}
+
 /** The trailing run of role:"user" messages is the active turn: pi stacks
  *  the prompt, queued nextTurn messages, and before_agent_start notes as
  *  consecutive user messages, so reading only the LAST one dropped every
@@ -1410,6 +1439,13 @@ export class ToolRoundTrips {
 	 *  engines (probe-verified on each); the late-delivery prompt stays
 	 *  text-only and its images re-attach through driver.run (native blocks on
 	 *  ACP, staged files on stream-json). */
+	/** True when the pending call is a live, non-escalated MCP bridge call
+	 *  whose HTTP response will be delivered directly to the running agy turn. */
+	isInlineBridgeCall(toolCallId: string): boolean {
+		const entry = this.#pending.get(toolCallId);
+		return entry?.kind === "bridge" && !entry.escalated;
+	}
+
 	resolve(
 		toolCallId: string,
 		text: string,
@@ -1568,12 +1604,24 @@ export function collectSteeredUserMessages(messages: Message[], pendingIds: read
 	for (let i = start; i < messages.length; i++) {
 		const m = messages[i];
 		if (m.role !== "user") continue;
-		if (isBacklogUserShape(blocksToText(m.content))) continue;
+		const rawText = blocksToText(m.content);
+		if (isBacklogUserShape(rawText) || isAcpSyntheticUserMessage(rawText)) continue;
 		const parts = lastMessageParts(m);
 		if (!parts.text && parts.images.length === 0) continue;
 		out.push({ index: i, text: parts.text ?? "", images: parts.images });
 	}
 	return out;
+}
+
+/** Frame user steering messages piggybacked onto a live MCP toolResult so the
+ *  running agy turn sees the steering on its very next step instead of waiting
+ *  until the parked turn finishes. Pure; exported for tests. */
+export function formatInlineSteerNote(steered: readonly SteeredUserMessage[]): string {
+	const body = steered.map((s) => s.text).filter(Boolean).join("\n\n");
+	const imageCount = steered.reduce((sum, s) => sum + s.images.length, 0);
+	const header = "[User steering message received while this tool was running — prioritize this update immediately:]";
+	if (body) return `${header}\n${body}`;
+	return `${header}\n(${imageCount} attached image${imageCount === 1 ? "" : "s"} included with this tool result.)`;
 }
 
 /** Frame late tool results so agy treats them as the results its bridge calls
@@ -1908,6 +1956,7 @@ async function runTurnDriver(
 		: deps.roundTrips.pendingIds;
 	const results = collectToolResults(context.messages, collectibleIds);
 	const isContinuation = results.length > 0;
+	const active = isContinuation ? deps.driver.reentry() : null;
 	// Scanned before the resolve loop: the pending set must still contain the
 	// parks being resolved. The steering floor is the session's dispatch
 	// cursor when one exists (dispatch length + delivered-through), else the
@@ -1924,6 +1973,21 @@ async function runTurnDriver(
 	// steer shipped as that dispatch's own prompt, so the post-outcome sweep
 	// must stay off (and its stranded-claim re-sweep with it).
 	let steerLedFresh = false;
+	// Set when steering messages are attached directly to an outgoing live MCP
+	// toolResult so agy sees them on its immediate next step (no waiting for
+	// the parked turn to end and no post-turn steered-redelivery-turn).
+	let steerDeliveredInline = false;
+	let inlineSteerIdx = -1;
+	if (active && steered.length > 0) {
+		for (let i = results.length - 1; i >= 0; i--) {
+			if (!deps.roundTrips.isInlineBridgeCall(results[i].toolCallId)) continue;
+			if (inlineSteerIdx < 0) inlineSteerIdx = i;
+			if (!results[i].isError) {
+				inlineSteerIdx = i;
+				break;
+			}
+		}
+	}
 	// Escalated calls answer through bridge_poll_result, not through an agy
 	// turn waiting on the park, so note them before resolving.
 	const escalatedNames = results
@@ -1936,8 +2000,31 @@ async function runTurnDriver(
 	// text-only: image blocks ride driver.run images instead, so both
 	// engines deliver them (ACP native prompt blocks; stream-json staged
 	// files).
-	for (const r of results)
-		deps.roundTrips.resolve(r.toolCallId, r.text, r.isError, r.images);
+	for (let i = 0; i < results.length; i++) {
+		const r = results[i];
+		if (i === inlineSteerIdx) {
+			const steerNote = formatInlineSteerNote(steered);
+			const combinedText = r.text.trim() ? `${r.text}\n\n${steerNote}` : steerNote;
+			const steerImages = steered.flatMap((s) => s.images);
+			const combinedImages = steerImages.length > 0 ? [...r.images, ...steerImages] : r.images;
+			if (deps.roundTrips.resolve(r.toolCallId, combinedText, r.isError, combinedImages)) {
+				steerDeliveredInline = true;
+				const deliveredThrough = steered[steered.length - 1].index + 1;
+				if (steerCursor) {
+					steerCursor.deliveredThrough = Math.max(steerCursor.deliveredThrough, deliveredThrough);
+				} else {
+					steerCursors.set(key, { dispatchedAt: 0, deliveredThrough });
+				}
+				deps.log?.(
+					"steered-inline-delivery",
+					{ callId: r.toolCallId, steered: steered.length, images: steerImages.length },
+					"info",
+				);
+			}
+		} else {
+			deps.roundTrips.resolve(r.toolCallId, r.text, r.isError, r.images);
+		}
+	}
 
 	// Late delivery: a toolResult whose park already failed (the abort/timeout
 	// path failed the park while the pi tool kept running). The work is done,
@@ -2068,7 +2155,6 @@ async function runTurnDriver(
 	// any. Recorded into stagedAgentByConversation once the outcome binds the
 	// conversation id, so later gate-closed turns pass the same agent.
 	let stagedAgentName: string | undefined;
-	const active = isContinuation ? deps.driver.reentry() : null;
 	if (active) {
 		handle = active;
 	} else {
@@ -2264,6 +2350,13 @@ async function runTurnDriver(
 					prompt: buildFullPrompt(sys, "", prompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect, acpLeanAgent, acpLeanBuiltins }) + stageImageNote(syncImages),
 					images: syncImages,
 				});
+				if (input.trimmedHistoryImages) {
+					deps.log?.(
+						"sync-history-images-trimmed",
+						{ key, dropped: input.trimmedHistoryImages, kept: input.images?.length ?? 0 },
+						"warn",
+					);
+				}
 				turn.bound(key);
 				turn.dispatching();
 				handle = await deps.driver.run({
@@ -2295,6 +2388,13 @@ async function runTurnDriver(
 								stageImageNote(syncImages),
 							images: syncImages,
 						});
+						if (fresh.trimmedHistoryImages) {
+							deps.log?.(
+								"sync-history-images-trimmed",
+								{ key, dropped: fresh.trimmedHistoryImages, kept: fresh.images?.length ?? 0, loadFailed: true },
+								"warn",
+							);
+						}
 						// Re-arm the settle: loadFailed invalidated and re-planned
 						// (phase syncing), and the swap prompt below is the turn's
 						// real dispatch — without this the settle finds a
@@ -2666,12 +2766,13 @@ async function runTurnDriver(
 	let lateStartFailed = false;
 	if (!ephemeral && isContinuation && outcome.status === "OK" && !outcome.aborted) {
 		const more = steerLedFresh ? [] : collectStranded();
-		// Steered messages join the same late run: pi delivered them into the
-		// context while the turn was parked and the reentry pass sent nothing
-		// to agy, so this sweep is the only delivery window left.
-		if (!steerLedFresh && (more.length > 0 || steered.length > 0)) {
+		const pendingSteered = steerDeliveredInline ? [] : steered;
+		// Steered messages that could not ride a live MCP toolResult (e.g.
+		// escalated or approval-only parks) join the same late run: this sweep
+		// is the remaining delivery window.
+		if (!steerLedFresh && (more.length > 0 || pendingSteered.length > 0)) {
 			const conv = redeliveryConversation ?? outcome.conversationId ?? existing?.conversationId ?? null;
-			const steerText = steered.map((s) => s.text).filter(Boolean).join("\n\n");
+			const steerText = pendingSteered.map((s) => s.text).filter(Boolean).join("\n\n");
 			const latePrompt = more.length > 0 ? buildLateResultPrompt(more, steerText || undefined) : steerText;
 			// stream-json silently drops any prompt past the cap (issue #2) and
 			// the dropped turn leaves the conversation unresponsive: slice the
@@ -2686,10 +2787,10 @@ async function runTurnDriver(
 					"warn",
 				);
 			}
-			const moreImages = [...more.flatMap((s) => s.images ?? []), ...steered.flatMap((s) => s.images)];
+			const moreImages = [...more.flatMap((s) => s.images ?? []), ...pendingSteered.flatMap((s) => s.images)];
 			deps.log?.(
 				"steered-redelivery-turn",
-				{ tools: more.map((s) => s.name), steered: steered.length, conversation: conv },
+				{ tools: more.map((s) => s.name), steered: pendingSteered.length, conversation: conv },
 				"info",
 			);
 			if (!conv) {
@@ -2698,11 +2799,11 @@ async function runTurnDriver(
 				// digest re-offers the steer once a conversation is bound.
 				for (const l of more) if (l.callId) deps.roundTrips.unclaim(l.callId);
 				lateStartFailed = true;
-				if (steered.length > 0) {
-					nextCount = steered[0].index;
-					nextBoundary = boundaryFingerprint(context.messages[steered[0].index - 1]);
+				if (pendingSteered.length > 0) {
+					nextCount = pendingSteered[0].index;
+					nextBoundary = boundaryFingerprint(context.messages[pendingSteered[0].index - 1]);
 				}
-				deps.log?.("turn-warning", { reason: "steer-redelivery-unbound", steered: steered.length }, "warn");
+				deps.log?.("turn-warning", { reason: "steer-redelivery-unbound", steered: pendingSteered.length }, "warn");
 			} else {
 				try {
 					const lateHandle = await deps.driver.run({
@@ -2722,7 +2823,7 @@ async function runTurnDriver(
 					// Accepted by agy from here on: a parked late run hands
 					// recovery to the next pass, which must not re-collect it.
 					const cursor = steerCursors.get(key);
-					if (cursor && steered.length > 0) cursor.deliveredThrough = steered[steered.length - 1].index + 1;
+					if (cursor && pendingSteered.length > 0) cursor.deliveredThrough = pendingSteered[pendingSteered.length - 1].index + 1;
 					if ((await drainTurn(lateHandle)) === "parked") return;
 					outcome = await lateHandle.outcome;
 				} catch (err) {
@@ -2733,9 +2834,9 @@ async function runTurnDriver(
 					// undelivered message, or the next turn reads the mismatched
 					// boundary as a mutated transcript and resets to full history.
 					lateStartFailed = true;
-					if (steered.length > 0) {
-						nextCount = steered[0].index;
-						nextBoundary = boundaryFingerprint(context.messages[steered[0].index - 1]);
+					if (pendingSteered.length > 0) {
+						nextCount = pendingSteered[0].index;
+						nextBoundary = boundaryFingerprint(context.messages[pendingSteered[0].index - 1]);
 					}
 					deps.log?.(
 						"turn-error",

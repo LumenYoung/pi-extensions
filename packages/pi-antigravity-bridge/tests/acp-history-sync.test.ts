@@ -127,6 +127,60 @@ describe("AcpHistorySync inputFor", () => {
 		const huge = "x".repeat(4 * 1024 * 1024);
 		expect(() => sync.inputFor({ prompt: huge })).toThrow(/compact/i);
 	});
+
+	it("trims oldest historical images first on frame-budget overflow while keeping newest and current-request images", () => {
+		const img1 = Buffer.alloc(900_000, 0x41).toString("base64"); // ~1.20 MB base64 (oldest)
+		const img2 = Buffer.alloc(900_000, 0x42).toString("base64"); // ~1.20 MB base64 (middle)
+		const img3 = Buffer.alloc(900_000, 0x43).toString("base64"); // ~1.20 MB base64 (newest history)
+		const reqImg = { data: Buffer.alloc(300_000, 0x44).toString("base64"), mimeType: "image/png" }; // ~400 KB current turn
+		const imgToolResult = (callId: string, data: string, ts: number): Message => ({
+			role: "toolResult",
+			toolCallId: callId,
+			toolName: "read",
+			isError: false,
+			content: [
+				{ type: "text", text: `Read image ${callId}` },
+				{ type: "image", data, mimeType: "image/png" },
+			],
+			timestamp: ts,
+		});
+		const messages: Message[] = [
+			user("inspect screenshots", 1),
+			assistant("reading", 2),
+			imgToolResult("c1", img1, 3),
+			imgToolResult("c2", img2, 4),
+			imgToolResult("c3", img3, 5),
+			assistant("done", 6),
+			user("continue", 7),
+		];
+		const sync = new AcpHistorySync(messages, undefined);
+		const input = sync.inputFor({ prompt: "continue", images: [reqImg] });
+
+		// All 4 images (~4.0 MB) exceed 3 MiB; dropping oldest 1 (img1) leaves
+		// reqImg + img2 + img3 (~2.8 MB) which fits cleanly under 3 MiB.
+		expect(input.trimmedHistoryImages).toBe(1);
+		expect(input.images).toEqual([
+			reqImg,
+			{ data: img2, mimeType: "image/png" },
+			{ data: img3, mimeType: "image/png" },
+		]);
+		expect(input.contextBlock?.text).toMatch(/Note: 1 oldest historical image attachment\(s\)/);
+		// The JSONL history still retains all three image placeholder records.
+		expect(input.contextBlock?.text).toContain("Read image c1");
+		expect(input.contextBlock?.text).toContain("Read image c2");
+		expect(input.contextBlock?.text).toContain("Read image c3");
+	});
+
+	it("still throws OutboundFrameBudgetError if frame exceeds budget even after dropping all historical images", () => {
+		const histImg = Buffer.alloc(900_000, 0x51).toString("base64");
+		const messages: Message[] = [
+			{ role: "user", content: [{ type: "image", data: histImg, mimeType: "image/png" }], timestamp: 1 } as Message,
+			assistant("seen", 2),
+			user("go", 3),
+		];
+		const sync = new AcpHistorySync(messages, undefined);
+		expect(() => sync.inputFor({ prompt: "z".repeat(3.2 * 1024 * 1024) })).toThrow(/compact/i);
+	});
 });
 
 describe("AcpHistorySync finish ordering", () => {

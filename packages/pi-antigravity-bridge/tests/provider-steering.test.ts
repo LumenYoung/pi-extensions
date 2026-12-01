@@ -1,18 +1,13 @@
 // Steering vs the park: a user message pi delivers into its context while an
-// agy turn is parked on a bridge round-trip never reaches agy - the
-// continuation pass re-attaches to the parked turn and sends no new user
-// event, and pi's queue is already drained so nothing re-triggers. The
-// transcript orders it [toolResult, user]; the model answers the pre-park
-// work and the turn ends idle (Baluard session 2026-11-25 11:54:21). The
-// provider must late-deliver those messages to agy after the parked turn
-// ends, and hold the watermark when that delivery fails to start.
-//
-// Hardened against the round-2 review: the delivery floor is a per-session
-// dispatch cursor, not the first-pending-toolResult anchor (a steer from an
-// EARLIER park of a chain sits before the newer park's toolResult); the
-// watermark hold also holds the boundary fingerprint; a steer leads a fresh
-// dispatch when the parked turn is already gone; oversized steers are
-// visibly truncated on stream-json (issue #2 silent drop).
+// agy turn is parked on a bridge round-trip must reach agy immediately on the
+// outgoing MCP toolResult when a live, non-escalated bridge call is resolving
+// (no blind continuation through old tool loops and no post-turn resurrection).
+// When inline MCP delivery is unavailable (escalated calls whose HTTP response
+// already returned STILL RUNNING, approval parks, or a dead turn), the
+// provider falls back to late delivery after the parked turn ends (or leads a
+// fresh dispatch on a dead turn), holding the watermark on failed starts and
+// visibly truncating oversized stream-json steers. Synthetic ACP nudges and
+// recovery notices never count as user steering.
 //
 // Run: npm test
 
@@ -28,6 +23,7 @@ import {
 	ToolRoundTrips,
 	boundaryFingerprint,
 	createStreamSimple,
+	isAcpSyntheticUserMessage,
 } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
 import type { StreamDriver, DriverActivity, DriverTurnRequest } from "../src/driver.js";
@@ -141,14 +137,31 @@ function rtFor(d: RecordingDriver, escalateAfterMs = 5_000): ToolRoundTrips {
 	return new ToolRoundTrips(d as unknown as StreamDriver, undefined, { escalateAfterMs });
 }
 
-test("steering: a user message landing mid-park is delivered to agy after the parked turn ends", async () => {
+type RoundTripResult = Awaited<ReturnType<ToolRoundTrips["onToolCall"]>>;
+
+function resolvedText(res: RoundTripResult): string {
+	assert.ok(!("escalated" in res), "expected inline bridge tool result, not escalated sentinel");
+	return res.content
+		.filter((b): b is { type: "text"; text: string } => b.type === "text")
+		.map((b) => b.text)
+		.join("\n");
+}
+
+function resolvedImages(res: RoundTripResult): Array<{ data: string; mimeType: string }> {
+	assert.ok(!("escalated" in res), "expected inline bridge tool result, not escalated sentinel");
+	return res.content
+		.filter((b): b is { type: "image"; data: string; mimeType: string } => b.type === "image")
+		.map(({ data, mimeType }) => ({ data, mimeType }));
+}
+
+test("steering: a user message landing mid-park is delivered inline on the live MCP toolResult", async () => {
 	const d = new RecordingDriver();
 	d.liveReentry = true;
 	d.outcomeConv = "conv-b";
 	const { cwd, key } = tmpWorkspace();
 	const store = new SessionStore(path.join(cwd, "sessions.json"));
 	const rt = rtFor(d);
-	rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	const callPromise = rt.onToolCall("c1", "bash", {}, new AbortController().signal);
 	rt.stampConversation("conv-b");
 
 	const context: TranscriptContext = normalizeContext({
@@ -156,11 +169,13 @@ test("steering: a user message landing mid-park is delivered to agy after the pa
 		messages: [toolResultMessage("c1", "pushed to origin"), userMessage(STEER)],
 	});
 	const errors = await drain(stream(rt, d as unknown as StreamDriver, store, cwd), context, cwd);
-	// The reentered parked turn settles without a run(); the steer is the
-	// only late run, addressed to the conversation that was parked.
-	assert.equal(d.runCalls, 1);
-	assert.equal(d.seen.opts?.conversationId, "conv-b");
-	assert.equal(d.seen.opts?.prompt, STEER);
+	const res = await callPromise;
+	// Delivered immediately on the outgoing MCP toolResult — no post-turn run().
+	assert.equal(d.runCalls, 0);
+	const text = resolvedText(res);
+	assert.match(text, /pushed to origin/);
+	assert.match(text, /User steering message/);
+	assert.match(text, new RegExp(STEER));
 	assert.equal(errors.length, 0);
 	assert.equal(store.get(key)?.lastMessageCount, 2);
 });
@@ -170,7 +185,7 @@ test("steering: a plain continuation without a user message starts no late run",
 	d.liveReentry = true;
 	const { cwd } = tmpWorkspace();
 	const rt = rtFor(d);
-	rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	const callPromise = rt.onToolCall("c1", "bash", {}, new AbortController().signal);
 
 	const context: TranscriptContext = normalizeContext({
 		systemPrompt: undefined,
@@ -178,16 +193,17 @@ test("steering: a plain continuation without a user message starts no late run",
 	});
 	const errors = await drain(stream(rt, d as unknown as StreamDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
 	assert.equal(d.runCalls, 0);
+	assert.equal(resolvedText(await callPromise), "pushed to origin");
 	assert.equal(errors.length, 0);
 });
 
-test("steering: image blocks ride the late delivery", async () => {
+test("steering: image blocks ride the inline MCP toolResult delivery", async () => {
 	const d = new RecordingDriver();
 	d.liveReentry = true;
 	d.outcomeConv = "conv-b";
 	const { cwd } = tmpWorkspace();
 	const rt = rtFor(d);
-	rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	const callPromise = rt.onToolCall("c1", "bash", {}, new AbortController().signal);
 	rt.stampConversation("conv-b");
 	const IMG = { data: "aWNvbg==", mimeType: "image/png" };
 
@@ -196,18 +212,20 @@ test("steering: image blocks ride the late delivery", async () => {
 		messages: [toolResultMessage("c1", "pushed"), userMessage(STEER, [IMG])],
 	});
 	const errors = await drain(stream(rt, d as unknown as StreamDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
-	assert.equal(d.runCalls, 1);
-	assert.deepEqual(d.seen.opts?.images, [IMG]);
+	const res = await callPromise;
+	assert.equal(d.runCalls, 0);
+	assert.deepEqual(resolvedImages(res), [IMG]);
+	assert.match(resolvedText(res), new RegExp(STEER));
 	assert.equal(errors.length, 0);
 });
 
-test("steering: several steered messages join a single late prompt", async () => {
+test("steering: several steered messages join a single inline steering note", async () => {
 	const d = new RecordingDriver();
 	d.liveReentry = true;
 	d.outcomeConv = "conv-b";
 	const { cwd } = tmpWorkspace();
 	const rt = rtFor(d);
-	rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	const callPromise = rt.onToolCall("c1", "bash", {}, new AbortController().signal);
 	rt.stampConversation("conv-b");
 
 	const context: TranscriptContext = normalizeContext({
@@ -215,8 +233,9 @@ test("steering: several steered messages join a single late prompt", async () =>
 		messages: [toolResultMessage("c1", "pushed"), userMessage("first note"), userMessage(STEER)],
 	});
 	const errors = await drain(stream(rt, d as unknown as StreamDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
-	assert.equal(d.runCalls, 1);
-	assert.equal(d.seen.opts?.prompt, `first note\n\n${STEER}`);
+	const text = resolvedText(await callPromise);
+	assert.equal(d.runCalls, 0);
+	assert.match(text, new RegExp(`first note\\n\\n${STEER}`));
 	assert.equal(errors.length, 0);
 });
 
@@ -244,7 +263,7 @@ test("steering: a stranded escalated result and a steer combine into one late pr
 	assert.equal(errors.length, 0);
 });
 
-test("steering: a failed late start holds the watermark and boundary so the digest re-offers the steer", async () => {
+test("steering: a failed late start on an escalated park holds the watermark and boundary so the digest re-offers the steer", async () => {
 	const d = new RecordingDriver();
 	d.liveReentry = true;
 	d.failRun = true;
@@ -252,8 +271,11 @@ test("steering: a failed late start holds the watermark and boundary so the dige
 	const { cwd, key } = tmpWorkspace();
 	const store = new SessionStore(path.join(cwd, "sessions.json"));
 	store.set(key, { conversationId: "conv-x", lastStepIdx: -1, lastMessageCount: 1 });
-	const rt = rtFor(d);
-	rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	const rt = rtFor(d, 30);
+	// Escalated call: HTTP response already returned STILL RUNNING, so steering
+	// cannot ride inline and must use the post-outcome redelivery fallback.
+	const escalated = rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	assert.deepEqual(await escalated, { escalated: true, callId: "c1", name: "bash" });
 
 	const steerMsg = userMessage(STEER);
 	const context: TranscriptContext = normalizeContext({
@@ -274,7 +296,7 @@ test("steering: a failed late start holds the watermark and boundary so the dige
 	assert.equal(errors.length, 0);
 });
 
-test("steering: a steer from an earlier park of a chain is delivered on a later pass", async () => {
+test("steering: a steer from an earlier park of a chain is delivered inline once on a later pass", async () => {
 	const d = new RecordingDriver();
 	d.outcomeConv = "conv-c";
 	const { cwd, key } = tmpWorkspace();
@@ -295,11 +317,10 @@ test("steering: a steer from an earlier park of a chain is delivered on a later 
 
 	// Pass 2: the steer landed during the FIRST park (c1, already resolved
 	// by its own earlier pass); c2 is the pending park this pass resolves.
-	// The first-pending-toolResult anchor is c2's result, which sits AFTER
-	// the steer - the dispatch cursor, not the anchor, must find it.
+	// The dispatch cursor finds the steer and attaches it inline to c2's result.
 	d.liveReentry = true;
 	const rt2 = rtFor(d);
-	rt2.onToolCall("c2", "bash", {}, new AbortController().signal);
+	const c2Promise = rt2.onToolCall("c2", "bash", {}, new AbortController().signal);
 	const context: TranscriptContext = normalizeContext({
 		systemPrompt: undefined,
 		messages: [
@@ -312,12 +333,26 @@ test("steering: a steer from an earlier park of a chain is delivered on a later 
 		],
 	});
 	const errors = await drain(stream(rt2, d as unknown as StreamDriver, store, cwd), context, cwd);
-	assert.equal(d.runCalls, 2);
-	assert.equal(d.seen.opts?.prompt, STEER);
-	assert.equal(d.seen.opts?.conversationId, "conv-c");
+	assert.equal(d.runCalls, 1);
+	assert.match(resolvedText(await c2Promise), new RegExp(STEER));
 	assert.equal(errors.length, 0);
-	// The steer reached agy before the settle: the record claims the tail.
 	assert.equal(store.get(key)?.lastMessageCount, 6);
+
+	// Pass 3: a subsequent park in the same turn must NOT re-deliver STEER.
+	const rt3 = rtFor(d);
+	const c3Promise = rt3.onToolCall("c3", "bash", {}, new AbortController().signal);
+	const context3: TranscriptContext = normalizeContext({
+		systemPrompt: undefined,
+		messages: [
+			...(context.messages as Message[]),
+			toolUseMessage("c3"),
+			toolResultMessage("c3", "third output"),
+		],
+	});
+	const errors3 = await drain(stream(rt3, d as unknown as StreamDriver, store, cwd), context3, cwd);
+	assert.equal(d.runCalls, 1);
+	assert.equal(resolvedText(await c3Promise), "third output");
+	assert.equal(errors3.length, 0);
 });
 
 test("steering: a steer leads the fresh dispatch when the parked turn is already gone", async () => {
@@ -343,13 +378,14 @@ test("steering: a steer leads the fresh dispatch when the parked turn is already
 	assert.equal(store.get(key)?.lastMessageCount, 2);
 });
 
-test("steering: an oversized steer is visibly truncated on stream-json", async () => {
+test("steering: an oversized steer on an escalated fallback is visibly truncated on stream-json", async () => {
 	const d = new RecordingDriver();
 	d.liveReentry = true;
 	d.outcomeConv = "conv-s";
 	const { cwd } = tmpWorkspace();
-	const rt = rtFor(d);
-	rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	const rt = rtFor(d, 30);
+	const escalated = rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	assert.deepEqual(await escalated, { escalated: true, callId: "c1", name: "bash" });
 	rt.stampConversation("conv-s");
 	const big = "y".repeat(STREAM_JSON_PROMPT_CAP + 8_192);
 
@@ -362,5 +398,58 @@ test("steering: an oversized steer is visibly truncated on stream-json", async (
 	const prompt = d.seen.opts?.prompt ?? "";
 	assert.match(prompt, /^\[truncated\]/);
 	assert.ok(Buffer.byteLength(prompt, "utf8") <= STREAM_JSON_PROMPT_CAP - STREAM_JSON_PROMPT_MARGIN);
+	assert.equal(errors.length, 0);
+});
+
+test("steering: synthetic ACP nudges and recovery notices are ignored (no self-wakeup, no inline hijack)", async () => {
+	const gentleNudge = [
+		"This is an efficiency nudge to compress early and keep context lean — not an overflow warning.",
+		"",
+		"Context breakdown: 52.0K tool | 8.1K text",
+		"",
+		"Compressible ranges (1, oldest first):",
+		"  m00010–m00040  31 msgs  42.0K [tool 90% | text 10%]",
+	].join("\n");
+	const emergencyNudge = [
+		"⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.",
+		"",
+		"Context breakdown: 180.0K tool",
+		"",
+		"Compressible ranges (1, oldest first):",
+		"  m00010–m00040  31 msgs  90.0K [tool 90% | text 10%]",
+	].join("\n");
+	const tier2Nudge = [
+		"Context breakdown: 40.0K summaries",
+		"",
+		"[TIER 2 DISTILLATION TRIGGER]",
+		"Target tier-1 blocks to distill (5):",
+		'  b1  20 msgs  12.0K→1.2K  "old work"',
+	].join("\n");
+	const recoveryNotice =
+		"[ACP recovery notice] Your previous turn ended in degenerate generation: its output contained 50 consecutive repetitions.";
+
+	assert.equal(isAcpSyntheticUserMessage(gentleNudge), true);
+	assert.equal(isAcpSyntheticUserMessage(emergencyNudge), true);
+	assert.equal(isAcpSyntheticUserMessage(tier2Nudge), true);
+	assert.equal(isAcpSyntheticUserMessage(recoveryNotice), true);
+	assert.equal(isAcpSyntheticUserMessage("Please compress the older context breakdown if needed."), false);
+	assert.equal(isAcpSyntheticUserMessage(STEER), false);
+
+	// Neither live inline park nor escalated fallback should treat ACP nudges as steering.
+	const d = new RecordingDriver();
+	d.liveReentry = true;
+	d.outcomeConv = "conv-acp";
+	const { cwd } = tmpWorkspace();
+	const rt = rtFor(d);
+	const callPromise = rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	rt.stampConversation("conv-acp");
+
+	const context: TranscriptContext = normalizeContext({
+		systemPrompt: undefined,
+		messages: [toolResultMessage("c1", "committed 8c4a285"), userMessage(gentleNudge)],
+	});
+	const errors = await drain(stream(rt, d as unknown as StreamDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
+	assert.equal(d.runCalls, 0);
+	assert.equal(resolvedText(await callPromise), "committed 8c4a285");
 	assert.equal(errors.length, 0);
 });
